@@ -10,4 +10,4 @@ Aplicación web privada con **React + Vite + Tailwind CSS + Supabase** (Auth + R
 - **Secrets (opcionales si ya están en `src/lib/supabase.js`):**
   - `VITE_SUPABASE_URL`
   - `VITE_SUPABASE_ANON_KEY`
-  - `VITE_HOUSEHOLD_ID` (`hogar-principal`)
+  - `VITE_HOUSEHOLD_ID` (`hogar-principal`) 
