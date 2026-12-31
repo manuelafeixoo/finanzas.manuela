@@ -1,32 +1,29 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Wallet,
   Plus,
-  Trash2,
   Pencil,
-  Check,
-  X,
-  LogOut,
+  Trash2,
   Download,
   Upload,
-  RotateCcw,
-  FileSpreadsheet,
-  Printer,
+  RefreshCw,
+  LogOut,
   ChevronLeft,
   ChevronRight,
+  Printer,
+  FileSpreadsheet,
+  Tags,
   Scale,
-  Tag,
-  Lock,
-  Mail,
-  Sparkles,
-  AlertCircle,
+  Receipt,
+  CheckCircle2,
+  AlertTriangle,
+  ArrowUpDown,
 } from 'lucide-react';
-import { supabase, HOUSEHOLD_ID, isSupabaseConfigured } from './lib/supabase';
+import { supabase, HOUSEHOLD_ID, hasSupabaseConfig } from './lib/supabase';
 
-const TABLE_NAME = 'household_accounting';
-const CACHE_PREFIX = 'hogar_contable_cache_';
+const STORAGE_CACHE_PREFIX = 'finanzas_manuela_cache_v1_';
 
-const DEFAULT_EXPENSE_CATEGORIES = [
+const DEFAULT_SUBCATEGORIES = [
   'Ocio Manuela',
   'Ocio Carlos',
   'Supermercado',
@@ -39,582 +36,557 @@ const DEFAULT_EXPENSE_CATEGORIES = [
   'Anual',
 ];
 
-const MONTHS_ES = [
-  'Enero',
-  'Febrero',
-  'Marzo',
-  'Abril',
-  'Mayo',
-  'Junio',
-  'Julio',
-  'Agosto',
-  'Septiembre',
-  'Octubre',
-  'Noviembre',
-  'Diciembre',
+const CHART_COLORS = [
+  '#10b981',
+  '#3b82f6',
+  '#f59e0b',
+  '#ec4899',
+  '#8b5cf6',
+  '#06b6d4',
+  '#ef4444',
+  '#84cc16',
+  '#f97316',
+  '#6366f1',
 ];
 
-const eur = (n) =>
-  new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'EUR' }).format(Number(n) || 0);
-
-const uid = (p) => `${p}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-
-const getCurrentMonthKey = () => {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-};
-
-const shiftMonthKey = (monthKey, delta) => {
-  const [y, m] = monthKey.split('-').map(Number);
-  const d = new Date(y, m - 1 + delta, 1);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-};
-
-const formatMonthLabel = (monthKey) => {
-  const [y, m] = monthKey.split('-').map(Number);
-  return `${MONTHS_ES[(m || 1) - 1]} ${y}`;
-};
-
-const createEmptyMonthData = () => ({
-  incomes: [], // { id, concept, day, quantity, total }
-  expenses: [], // { id, concept, day, quantity, total, category }
-  saldoItems: [], // { id, concept, day, quantity, total } (apuntes informativos del apartado Saldo)
-  overrides: {
-    incomeTotal: null, // number | null
-    expenseTotal: null, // number | null
-    saldoTotal: null, // number | null
+const DEFAULT_MONTH_DATA = () => ({
+  income: [],
+  expense: [],
+  balanceItems: [],
+  manualTotals: {
+    income: null,
+    expense: null,
+    balance: null,
   },
   comparison: {
     paperExpense: '',
     paperSavings: '',
-    bankExpenseOverride: null, // number | null (si es null se pre-rellena automático)
-    bankSavingsOverride: null, // number | null
+    bankExpense: '',
+    bankSavings: '',
+    bankExpenseManual: false,
+    bankSavingsManual: false,
     notes: '',
   },
 });
 
-const INITIAL_STATE = {
-  categories: [...DEFAULT_EXPENSE_CATEGORIES],
-  months: {}, // { 'YYYY-MM': monthData }
+const INITIAL_DATA = {
+  subcategories: [...DEFAULT_SUBCATEGORIES],
+  months: {},
 };
 
-const normalizeState = (raw) => ({
-  categories:
-    Array.isArray(raw?.categories) && raw.categories.length > 0
-      ? raw.categories
-      : [...DEFAULT_EXPENSE_CATEGORIES],
-  months: raw?.months && typeof raw.months === 'object' ? raw.months : {},
-});
+const uid = (prefix = 'id') =>
+  `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-const getMonthData = (state, monthKey) => {
-  const m = state.months?.[monthKey];
-  if (!m) return createEmptyMonthData();
-  return {
-    incomes: Array.isArray(m.incomes) ? m.incomes : [],
-    expenses: Array.isArray(m.expenses) ? m.expenses : [],
-    saldoItems: Array.isArray(m.saldoItems) ? m.saldoItems : [],
-    overrides: {
-      incomeTotal: m.overrides?.incomeTotal ?? null,
-      expenseTotal: m.overrides?.expenseTotal ?? null,
-      saldoTotal: m.overrides?.saldoTotal ?? null,
-    },
-    comparison: {
-      paperExpense: m.comparison?.paperExpense ?? '',
-      paperSavings: m.comparison?.paperSavings ?? '',
-      bankExpenseOverride: m.comparison?.bankExpenseOverride ?? null,
-      bankSavingsOverride: m.comparison?.bankSavingsOverride ?? null,
-      notes: m.comparison?.notes ?? '',
-    },
-  };
+const eur = (n) =>
+  new Intl.NumberFormat('es-ES', {
+    style: 'currency',
+    currency: 'EUR',
+  }).format(Number(n) || 0);
+
+const currentYm = () => {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+};
+
+const shiftYm = (ym, delta) => {
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(y, (m || 1) - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const formatMonthLabel = (ym) => {
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(y, (m || 1) - 1, 1);
+  const txt = d.toLocaleDateString('es-ES', { month: 'long', year: 'numeric' });
+  return txt.charAt(0).toUpperCase() + txt.slice(1);
+};
+
+const normalizeData = (raw) => {
+  const base = raw && typeof raw === 'object' ? raw : {};
+  const subcategories =
+    Array.isArray(base.subcategories) && base.subcategories.length > 0
+      ? base.subcategories
+      : [...DEFAULT_SUBCATEGORIES];
+
+  const months = {};
+  if (base.months && typeof base.months === 'object') {
+    for (const [ym, mData] of Object.entries(base.months)) {
+      const def = DEFAULT_MONTH_DATA();
+      months[ym] = {
+        income: Array.isArray(mData?.income) ? mData.income : [],
+        expense: Array.isArray(mData?.expense) ? mData.expense : [],
+        balanceItems: Array.isArray(mData?.balanceItems) ? mData.balanceItems : [],
+        manualTotals: {
+          income: mData?.manualTotals?.income ?? null,
+          expense: mData?.manualTotals?.expense ?? null,
+          balance: mData?.manualTotals?.balance ?? null,
+        },
+        comparison: {
+          ...def.comparison,
+          ...(mData?.comparison || {}),
+        },
+      };
+    }
+  }
+
+  return { subcategories, months };
+};
+
+const csvEscape = (val) => {
+  const s = String(val ?? '');
+  if (/[;"\n\r]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
 };
 
 export default function App() {
-  // --- Auth state ---
   const [session, setSession] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [authEmail, setAuthEmail] = useState('');
-  const [authPassword, setAuthPassword] = useState('');
-  const [authMode, setAuthMode] = useState('password'); // 'password' | 'magic'
-  const [authMsg, setAuthMsg] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
 
-  // --- App state ---
-  const [state, setState] = useState(INITIAL_STATE);
-  const [syncStatus, setSyncStatus] = useState('idle'); // idle | conectando | sincronizado | guardando | error
-  const [activeTab, setActiveTab] = useState('contabilidad'); // contabilidad | comparativa | categorias | exportar
-  const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthKey);
+  const [data, setData] = useState(INITIAL_DATA);
+  const [selectedMonth, setSelectedMonth] = useState(currentYm);
+  const [activeTab, setActiveTab] = useState('monthly'); // monthly | comparison | subcategories | export
 
-  // Form states for adding items
-  const [incForm, setIncForm] = useState({ concept: '', day: '1', quantity: '1', total: '' });
-  const [expForm, setExpForm] = useState({
+  const [syncStatus, setSyncStatus] = useState('idle'); // idle | syncing | synced | error
+  const [syncMessage, setSyncMessage] = useState('');
+
+  // Quick add forms
+  const [incomeForm, setIncomeForm] = useState({ concept: '', day: '1', qty: '1', total: '' });
+  const [expenseForm, setExpenseForm] = useState({
     concept: '',
+    subcategory: DEFAULT_SUBCATEGORIES[0],
     day: '1',
-    quantity: '1',
+    qty: '1',
     total: '',
-    category: DEFAULT_EXPENSE_CATEGORIES[0],
   });
-  const [salForm, setSalForm] = useState({ concept: '', day: '1', quantity: '1', total: '' });
+  const [balanceForm, setBalanceForm] = useState({ concept: '', day: '1', qty: '1', total: '' });
 
-  // Category filter & management
-  const [expenseCategoryFilter, setExpenseCategoryFilter] = useState('all');
-  const [newCategoryName, setNewCategoryName] = useState('');
-  const [editingCat, setEditingCat] = useState(null);
-  const [editingCatValue, setEditingCatValue] = useState('');
+  const [expenseFilterSub, setExpenseFilterSub] = useState('ALL');
+  const [editingRow, setEditingRow] = useState(null); // { section, id, concept, subcategory, day, qty, total }
 
-  // Inline item edit
-  const [editingItem, setEditingItem] = useState(null); // { section, id, data }
+  // Subcategories management
+  const [newSubName, setNewSubName] = useState('');
+  const [editingSubIdx, setEditingSubIdx] = useState(null);
+  const [editingSubValue, setEditingSubValue] = useState('');
 
-  // Export range
-  const [exportStart, setExportStart] = useState(() => `${getCurrentMonthKey()}-01`);
-  const [exportEnd, setExportEnd] = useState(() => {
-    const now = new Date();
-    const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-    return `${getCurrentMonthKey()}-${String(lastDay).padStart(2, '0')}`;
-  });
+  // Export range & sorting
+  const [rangeStart, setRangeStart] = useState(() => `${currentYm().slice(0, 4)}-01-01`);
+  const [rangeEnd, setRangeEnd] = useState(() => `${currentYm()}-31`);
+  const [reportSortBy, setReportSortBy] = useState('date'); // date | section | subcategory | concept
+  const [reportSortDir, setReportSortDir] = useState('asc'); // asc | desc
 
-  const skipNextPushRef = useRef(false);
-  const isSavingRef = useRef(false);
-  const stateRef = useRef(state);
-  stateRef.current = state;
+  const fileInputRef = useRef(null);
+  const saveTimerRef = useRef(null);
+  const skipNextRemoteSaveRef = useRef(false);
 
-  const cacheKey = session?.user?.id ? `${CACHE_PREFIX}${session.user.id}` : null;
-
-  // --- 1. Supabase Auth session listener ---
+  // Auth listener
   useEffect(() => {
-    if (!isSupabaseConfigured || !supabase) {
+    if (!hasSupabaseConfig || !supabase) {
       setAuthLoading(false);
       return;
     }
 
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data?.session ?? null);
+    let mounted = true;
+    supabase.auth.getSession().then(({ data: res }) => {
+      if (!mounted) return;
+      setSession(res.session || null);
       setAuthLoading(false);
     });
 
     const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      setSession(nextSession ?? null);
+      setSession(nextSession || null);
       if (!nextSession) {
-        // Limpiar caché local al cerrar sesión
-        Object.keys(localStorage).forEach((k) => {
-          if (k.startsWith(CACHE_PREFIX)) localStorage.removeItem(k);
-        });
-        setState(INITIAL_STATE);
+        setData(INITIAL_DATA);
         setSyncStatus('idle');
       }
     });
 
     return () => {
+      mounted = false;
       listener?.subscription?.unsubscribe();
     };
   }, []);
 
-  // --- 2. Load data & Realtime ONLY when authenticated ---
-  useEffect(() => {
-    if (!session || !supabase) return;
-    let active = true;
+  const cacheKey = session?.user?.id ? `${STORAGE_CACHE_PREFIX}${session.user.id}` : null;
 
-    // Leer caché temporal si existe para esta sesión
-    if (cacheKey) {
-      try {
-        const cached = localStorage.getItem(cacheKey);
-        if (cached) {
-          skipNextPushRef.current = true;
-          setState(normalizeState(JSON.parse(cached)));
-        }
-      } catch (_) {}
-    }
+  const loadFromSupabase = async (currentSession) => {
+    if (!supabase || !currentSession?.user) return;
+    setSyncStatus('syncing');
+    setSyncMessage('');
 
-    const fetchRemote = async () => {
-      setSyncStatus('conectando');
-      const { data, error } = await supabase
-        .from(TABLE_NAME)
-        .select('data')
+    try {
+      const { data: row, error } = await supabase
+        .from('household_accounting')
+        .select('data, updated_at')
         .eq('household_id', HOUSEHOLD_ID)
         .maybeSingle();
 
-      if (!active) return;
-      if (error) {
-        setSyncStatus('error');
-        return;
-      }
+      if (error) throw error;
 
-      if (data?.data) {
-        const remote = normalizeState(data.data);
-        skipNextPushRef.current = true;
-        setState(remote);
-        if (cacheKey) localStorage.setItem(cacheKey, JSON.stringify(remote));
-        setSyncStatus('sincronizado');
+      skipNextRemoteSaveRef.current = true;
+      if (row?.data) {
+        const normalized = normalizeData(row.data);
+        setData(normalized);
+        if (cacheKey) {
+          localStorage.setItem(cacheKey, JSON.stringify(normalized));
+        }
       } else {
-        // Primera vez del hogar en Supabase
-        const seed = normalizeState(INITIAL_STATE);
-        await supabase.from(TABLE_NAME).upsert(
+        const normalized = normalizeData(INITIAL_DATA);
+        setData(normalized);
+      }
+      setSyncStatus('synced');
+    } catch (err) {
+      setSyncStatus('error');
+      setSyncMessage(err?.message || 'Error al cargar desde Supabase');
+    }
+  };
+
+  const pushToSupabase = async (payloadData) => {
+    if (!supabase || !session?.user) return;
+    setSyncStatus('syncing');
+    setSyncMessage('');
+
+    try {
+      const { error } = await supabase
+        .from('household_accounting')
+        .upsert(
           {
             household_id: HOUSEHOLD_ID,
-            data: seed,
+            data: payloadData,
             updated_at: new Date().toISOString(),
             updated_by: session.user.id,
           },
           { onConflict: 'household_id' }
         );
-        if (active) setSyncStatus('sincronizado');
+
+      if (error) throw error;
+      setSyncStatus('synced');
+    } catch (err) {
+      setSyncStatus('error');
+      setSyncMessage(err?.message || 'Error al guardar en Supabase');
+    }
+  };
+
+  // Load cached data & fetch remote + realtime subscription
+  useEffect(() => {
+    if (!session?.user || !cacheKey) return;
+
+    try {
+      const cached = localStorage.getItem(cacheKey);
+      if (cached) {
+        skipNextRemoteSaveRef.current = true;
+        setData(normalizeData(JSON.parse(cached)));
       }
-    };
+    } catch (_) {}
 
-    fetchRemote();
+    loadFromSupabase(session);
 
+    if (!supabase) return;
     const channel = supabase
-      .channel(`accounting-${HOUSEHOLD_ID}`)
+      .channel(`household_accounting_${HOUSEHOLD_ID}`)
       .on(
         'postgres_changes',
         {
           event: '*',
           schema: 'public',
-          table: TABLE_NAME,
+          table: 'household_accounting',
           filter: `household_id=eq.${HOUSEHOLD_ID}`,
         },
         (payload) => {
-          if (!active || isSavingRef.current) return;
-          const nextData = payload.new?.data;
-          if (!nextData) return;
-          const remote = normalizeState(nextData);
-          const remoteStr = JSON.stringify(remote);
-          if (remoteStr !== JSON.stringify(stateRef.current)) {
-            skipNextPushRef.current = true;
-            setState(remote);
-            if (cacheKey) localStorage.setItem(cacheKey, remoteStr);
-            setSyncStatus('sincronizado');
-          }
+          const nextRaw = payload.new?.data;
+          if (!nextRaw) return;
+          const normalized = normalizeData(nextRaw);
+          skipNextRemoteSaveRef.current = true;
+          setData(normalized);
+          try {
+            localStorage.setItem(cacheKey, JSON.stringify(normalized));
+          } catch (_) {}
+          setSyncStatus('synced');
         }
       )
       .subscribe();
 
     return () => {
-      active = false;
       supabase.removeChannel(channel);
     };
-  }, [session, cacheKey]);
+  }, [session?.user?.id, cacheKey]);
 
-  // --- 3. Persist state changes to cache + Supabase ---
+  // Debounced cache + Supabase sync on data change
   useEffect(() => {
-    if (!session || !supabase) return;
+    if (!session?.user || !cacheKey) return;
 
-    if (cacheKey) {
-      try {
-        localStorage.setItem(cacheKey, JSON.stringify(state));
-      } catch (_) {}
-    }
+    try {
+      localStorage.setItem(cacheKey, JSON.stringify(data));
+    } catch (_) {}
 
-    if (skipNextPushRef.current) {
-      skipNextPushRef.current = false;
+    if (skipNextRemoteSaveRef.current) {
+      skipNextRemoteSaveRef.current = false;
       return;
     }
 
-    let cancelled = false;
-    const timer = setTimeout(async () => {
-      isSavingRef.current = true;
-      setSyncStatus('guardando');
-      try {
-        const { error } = await supabase.from(TABLE_NAME).upsert(
-          {
-            household_id: HOUSEHOLD_ID,
-            data: state,
-            updated_at: new Date().toISOString(),
-            updated_by: session.user.id,
-          },
-          { onConflict: 'household_id' }
-        );
-        if (!cancelled) setSyncStatus(error ? 'error' : 'sincronizado');
-      } catch (_) {
-        if (!cancelled) setSyncStatus('error');
-      } finally {
-        setTimeout(() => {
-          isSavingRef.current = false;
-        }, 250);
-      }
-    }, 300);
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      pushToSupabase(data);
+    }, 450);
 
     return () => {
-      cancelled = true;
-      clearTimeout(timer);
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     };
-  }, [state, session, cacheKey]);
+  }, [data, session?.user?.id, cacheKey]);
 
-  // Keep expForm.category valid if categories change
-  useEffect(() => {
-    if (!state.categories.includes(expForm.category)) {
-      setExpForm((prev) => ({ ...prev, category: state.categories[0] || '' }));
-    }
-  }, [state.categories, expForm.category]);
+  const monthObj = useMemo(() => {
+    const def = DEFAULT_MONTH_DATA();
+    const raw = data.months?.[selectedMonth];
+    if (!raw) return def;
+    return {
+      ...def,
+      ...raw,
+      manualTotals: { ...def.manualTotals, ...(raw.manualTotals || {}) },
+      comparison: { ...def.comparison, ...(raw.comparison || {}) },
+    };
+  }, [data.months, selectedMonth]);
 
-  // --- Helpers to update selected month ---
-  const currentMonth = useMemo(
-    () => getMonthData(state, selectedMonth),
-    [state, selectedMonth]
-  );
-
-  const updateMonth = (monthKey, updater) => {
-    setState((prev) => {
-      const existing = getMonthData(prev, monthKey);
-      const nextMonth = updater(existing);
+  const updateMonth = (updater) => {
+    setData((prev) => {
+      const def = DEFAULT_MONTH_DATA();
+      const current = prev.months?.[selectedMonth] || def;
+      const merged = {
+        ...def,
+        ...current,
+        manualTotals: { ...def.manualTotals, ...(current.manualTotals || {}) },
+        comparison: { ...def.comparison, ...(current.comparison || {}) },
+      };
+      const nextMonth = typeof updater === 'function' ? updater(merged) : updater;
       return {
         ...prev,
         months: {
-          ...prev.months,
-          [monthKey]: nextMonth,
+          ...(prev.months || {}),
+          [selectedMonth]: nextMonth,
         },
       };
     });
   };
 
-  // --- Live calculations (NO carry-over from previous month) ---
-  const autoIncomeTotal = useMemo(
-    () => currentMonth.incomes.reduce((s, x) => s + (Number(x.total) || 0), 0),
-    [currentMonth.incomes]
+  const calcIncome = useMemo(
+    () => monthObj.income.reduce((s, r) => s + (Number(r.total) || 0), 0),
+    [monthObj.income]
   );
-  const autoExpenseTotal = useMemo(
-    () => currentMonth.expenses.reduce((s, x) => s + (Number(x.total) || 0), 0),
-    [currentMonth.expenses]
+  const calcExpense = useMemo(
+    () => monthObj.expense.reduce((s, r) => s + (Number(r.total) || 0), 0),
+    [monthObj.expense]
   );
+  const calcBalance = calcIncome - calcExpense;
 
-  const effectiveIncomeTotal =
-    currentMonth.overrides.incomeTotal !== null
-      ? Number(currentMonth.overrides.incomeTotal)
-      : autoIncomeTotal;
+  const totalIncome =
+    monthObj.manualTotals.income !== null && monthObj.manualTotals.income !== ''
+      ? Number(monthObj.manualTotals.income)
+      : calcIncome;
+  const totalExpense =
+    monthObj.manualTotals.expense !== null && monthObj.manualTotals.expense !== ''
+      ? Number(monthObj.manualTotals.expense)
+      : calcExpense;
+  const totalBalance =
+    monthObj.manualTotals.balance !== null && monthObj.manualTotals.balance !== ''
+      ? Number(monthObj.manualTotals.balance)
+      : calcBalance;
 
-  const effectiveExpenseTotal =
-    currentMonth.overrides.expenseTotal !== null
-      ? Number(currentMonth.overrides.expenseTotal)
-      : autoExpenseTotal;
-
-  const autoSaldoTotal = effectiveIncomeTotal - effectiveExpenseTotal;
-  const effectiveSaldoTotal =
-    currentMonth.overrides.saldoTotal !== null
-      ? Number(currentMonth.overrides.saldoTotal)
-      : autoSaldoTotal;
-
-  // --- Auth actions ---
   const handleLogin = async (e) => {
     e.preventDefault();
-    setAuthError('');
-    setAuthMsg('');
     if (!supabase) return;
-
-    if (authMode === 'magic') {
-      const { error } = await supabase.auth.signInWithOtp({
-        email: authEmail.trim(),
-        options: { emailRedirectTo: window.location.origin + window.location.pathname },
-      });
-      if (error) setAuthError(error.message);
-      else setAuthMsg('Te hemos enviado un enlace mágico a tu correo.');
-    } else {
+    setAuthBusy(true);
+    setAuthError('');
+    try {
       const { error } = await supabase.auth.signInWithPassword({
-        email: authEmail.trim(),
-        password: authPassword,
+        email: email.trim(),
+        password,
       });
-      if (error) setAuthError('Credenciales incorrectas o usuario no autorizado.');
+      if (error) throw error;
+    } catch (err) {
+      setAuthError(err?.message || 'No se pudo iniciar sesión');
+    } finally {
+      setAuthBusy(false);
     }
   };
 
   const handleLogout = async () => {
-    if (!window.confirm('¿Seguro que quieres cerrar sesión?')) return;
-    if (cacheKey) localStorage.removeItem(cacheKey);
-    await supabase?.auth.signOut();
+    if (cacheKey) {
+      try {
+        localStorage.removeItem(cacheKey);
+      } catch (_) {}
+    }
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
   };
 
-  // --- CRUD for Incomes / Expenses / Saldo ---
-  const checkOverridesOnRecalc = (overrides) => {
-    const hasManual =
-      overrides.incomeTotal !== null ||
-      overrides.expenseTotal !== null ||
-      overrides.saldoTotal !== null;
-    if (!hasManual) return overrides;
-    const keep = window.confirm(
-      'Hay totales con ajuste manual en este mes. ¿Quieres CONSERVAR los ajustes manuales?\n\nPulsa Aceptar para conservarlos o Cancelar para volver al cálculo automático.'
-    );
-    return keep ? overrides : { incomeTotal: null, expenseTotal: null, saldoTotal: null };
-  };
+  const addItem = (section, form, resetForm) => {
+    const totalNum = parseFloat(String(form.total).replace(',', '.'));
+    if (!form.concept.trim() || Number.isNaN(totalNum)) return;
+    const dayNum = Math.min(31, Math.max(1, parseInt(form.day, 10) || 1));
+    const qtyNum = Math.max(1, parseFloat(String(form.qty).replace(',', '.')) || 1);
 
-  const handleAddItem = (section, e) => {
-    e.preventDefault();
-    const form = section === 'incomes' ? incForm : section === 'expenses' ? expForm : salForm;
-    const totalNum = parseFloat(form.total);
-    if (!form.concept.trim() || isNaN(totalNum)) return;
-
-    const newItem = {
-      id: uid(section.slice(0, 3)),
+    const row = {
+      id: uid('row'),
       concept: form.concept.trim(),
-      day: Math.min(31, Math.max(1, parseInt(form.day, 10) || 1)),
-      quantity: parseFloat(form.quantity) || 1,
+      day: dayNum,
+      qty: qtyNum,
       total: totalNum,
-      ...(section === 'expenses' ? { category: form.category || state.categories[0] || '' } : {}),
+      ...(section === 'expense'
+        ? { subcategory: form.subcategory || data.subcategories[0] || 'Hogar' }
+        : {}),
     };
 
-    updateMonth(selectedMonth, (m) => ({
+    updateMonth((m) => ({
       ...m,
-      [section]: [...m[section], newItem].sort((a, b) => a.day - b.day),
-      overrides: checkOverridesOnRecalc(m.overrides),
+      [section]: [...m[section], row],
     }));
-
-    if (section === 'incomes') setIncForm({ concept: '', day: '1', quantity: '1', total: '' });
-    if (section === 'expenses')
-      setExpForm((p) => ({ ...p, concept: '', day: '1', quantity: '1', total: '' }));
-    if (section === 'saldoItems') setSalForm({ concept: '', day: '1', quantity: '1', total: '' });
+    resetForm();
   };
 
-  const handleDeleteItem = (section, id) => {
-    if (!window.confirm('¿Eliminar este movimiento?')) return;
-    updateMonth(selectedMonth, (m) => ({
+  const deleteItem = (section, id) => {
+    updateMonth((m) => ({
       ...m,
-      [section]: m[section].filter((x) => x.id !== id),
-      overrides: checkOverridesOnRecalc(m.overrides),
+      [section]: m[section].filter((r) => r.id !== id),
     }));
   };
 
-  const startEditItem = (section, item) => {
-    setEditingItem({ section, id: item.id, data: { ...item } });
+  const startEditItem = (section, row) => {
+    setEditingRow({
+      section,
+      id: row.id,
+      concept: row.concept,
+      subcategory: row.subcategory || data.subcategories[0] || 'Hogar',
+      day: String(row.day || 1),
+      qty: String(row.qty || 1),
+      total: String(row.total ?? ''),
+    });
   };
 
-  const saveEditItem = () => {
-    if (!editingItem) return;
-    const { section, id, data } = editingItem;
-    const totalNum = parseFloat(data.total);
-    if (!data.concept.trim() || isNaN(totalNum)) return;
+  const saveEditItem = (e) => {
+    e.preventDefault();
+    if (!editingRow) return;
+    const totalNum = parseFloat(String(editingRow.total).replace(',', '.'));
+    if (!editingRow.concept.trim() || Number.isNaN(totalNum)) return;
 
-    updateMonth(selectedMonth, (m) => ({
+    updateMonth((m) => ({
       ...m,
-      [section]: m[section]
-        .map((x) =>
-          x.id === id
-            ? {
-                ...x,
-                ...data,
-                concept: data.concept.trim(),
-                day: Math.min(31, Math.max(1, parseInt(data.day, 10) || 1)),
-                quantity: parseFloat(data.quantity) || 1,
-                total: totalNum,
-              }
-            : x
-        )
-        .sort((a, b) => a.day - b.day),
-      overrides: checkOverridesOnRecalc(m.overrides),
+      [editingRow.section]: m[editingRow.section].map((r) =>
+        r.id === editingRow.id
+          ? {
+              ...r,
+              concept: editingRow.concept.trim(),
+              day: Math.min(31, Math.max(1, parseInt(editingRow.day, 10) || 1)),
+              qty: Math.max(1, parseFloat(String(editingRow.qty).replace(',', '.')) || 1),
+              total: totalNum,
+              ...(editingRow.section === 'expense' ? { subcategory: editingRow.subcategory } : {}),
+            }
+          : r
+      ),
     }));
-    setEditingItem(null);
+    setEditingRow(null);
   };
 
-  const setManualOverride = (field, currentValue) => {
+  const adjustManualTotal = (key) => {
+    const currentVal =
+      key === 'income' ? totalIncome : key === 'expense' ? totalExpense : totalBalance;
     const input = window.prompt(
-      'Introduce el importe manual (€) para este total (deja vacío para volver a automático):',
-      String(currentValue)
+      `Ajuste manual para ${
+        key === 'income' ? 'Total Ingresos' : key === 'expense' ? 'Total Gastos' : 'Saldo del mes'
+      } (€). Déjalo vacío para volver al cálculo automático:`,
+      String(currentVal)
     );
     if (input === null) return;
-    if (input.trim() === '') {
-      updateMonth(selectedMonth, (m) => ({
-        ...m,
-        overrides: { ...m.overrides, [field]: null },
-      }));
-      return;
-    }
-    const parsed = parseFloat(input.replace(',', '.'));
-    if (isNaN(parsed)) return;
-    updateMonth(selectedMonth, (m) => ({
+    const trimmed = input.trim();
+    updateMonth((m) => ({
       ...m,
-      overrides: { ...m.overrides, [field]: parsed },
+      manualTotals: {
+        ...m.manualTotals,
+        [key]: trimmed === '' ? null : parseFloat(trimmed.replace(',', '.')) || 0,
+      },
     }));
   };
 
-  const clearOverride = (field) => {
-    updateMonth(selectedMonth, (m) => ({
+  const resetManualTotal = (key) => {
+    updateMonth((m) => ({
       ...m,
-      overrides: { ...m.overrides, [field]: null },
+      manualTotals: {
+        ...m.manualTotals,
+        [key]: null,
+      },
     }));
   };
 
-  // --- Categories CRUD ---
-  const handleAddCategory = (e) => {
+  // Subcategories CRUD
+  const handleAddSubcategory = (e) => {
     e.preventDefault();
-    const name = newCategoryName.trim();
-    if (!name || state.categories.includes(name)) return;
-    setState((prev) => ({ ...prev, categories: [...prev.categories, name] }));
-    setNewCategoryName('');
+    const name = newSubName.trim();
+    if (!name || data.subcategories.includes(name)) return;
+    setData((prev) => ({
+      ...prev,
+      subcategories: [...prev.subcategories, name],
+    }));
+    setNewSubName('');
   };
 
-  const handleRenameCategory = (oldName) => {
-    const nextName = editingCatValue.trim();
-    if (!nextName || oldName === nextName) {
-      setEditingCat(null);
-      return;
-    }
-    setState((prev) => {
-      const nextMonths = { ...prev.months };
-      Object.keys(nextMonths).forEach((mk) => {
-        if (Array.isArray(nextMonths[mk]?.expenses)) {
-          nextMonths[mk] = {
-            ...nextMonths[mk],
-            expenses: nextMonths[mk].expenses.map((ex) =>
-              ex.category === oldName ? { ...ex, category: nextName } : ex
-            ),
-          };
-        }
-      });
-      return {
-        ...prev,
-        categories: prev.categories.map((c) => (c === oldName ? nextName : c)),
-        months: nextMonths,
-      };
+  const handleSaveSubcategory = (idx) => {
+    const nextName = editingSubValue.trim();
+    if (!nextName) return;
+    const oldName = data.subcategories[idx];
+    setData((prev) => {
+      const nextSubs = prev.subcategories.map((s, i) => (i === idx ? nextName : s));
+      const nextMonths = {};
+      for (const [ym, m] of Object.entries(prev.months || {})) {
+        nextMonths[ym] = {
+          ...m,
+          expense: (m.expense || []).map((r) =>
+            r.subcategory === oldName ? { ...r, subcategory: nextName } : r
+          ),
+        };
+      }
+      return { subcategories: nextSubs, months: nextMonths };
     });
-    setEditingCat(null);
+    setEditingSubIdx(null);
+    setEditingSubValue('');
   };
 
-  const handleDeleteCategory = (name) => {
-    if (state.categories.length <= 1) return;
-    if (!window.confirm(`¿Eliminar el subapartado "${name}"?`)) return;
-    const fallback = state.categories.find((c) => c !== name) || '';
-    setState((prev) => {
-      const nextMonths = { ...prev.months };
-      Object.keys(nextMonths).forEach((mk) => {
-        if (Array.isArray(nextMonths[mk]?.expenses)) {
-          nextMonths[mk] = {
-            ...nextMonths[mk],
-            expenses: nextMonths[mk].expenses.map((ex) =>
-              ex.category === name ? { ...ex, category: fallback } : ex
-            ),
-          };
-        }
-      });
-      return {
-        ...prev,
-        categories: prev.categories.filter((c) => c !== name),
-        months: nextMonths,
-      };
-    });
+  const handleDeleteSubcategory = (idx) => {
+    const target = data.subcategories[idx];
+    if (!window.confirm(`¿Eliminar el subapartado "${target}"?`)) return;
+    setData((prev) => ({
+      ...prev,
+      subcategories: prev.subcategories.filter((_, i) => i !== idx),
+    }));
   };
 
-  // --- Backup JSON Export / Import / Reset ---
-  const handleExportJSON = () => {
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+  // Backup Export / Import JSON
+  const handleExportJson = () => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `contabilidad-hogar-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `finanzas-manuela-${selectedMonth}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  const handleImportJSON = (e) => {
+  const handleImportJson = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
       try {
         const parsed = JSON.parse(String(reader.result));
-        if (!parsed || typeof parsed !== 'object') return;
-        if (
-          window.confirm(
-            '¿Sobrescribir TODOS los datos actuales con esta copia de seguridad JSON?'
-          )
-        ) {
-          setState(normalizeState(parsed));
+        if (!window.confirm('¿Sobrescribir los datos actuales con esta copia de seguridad JSON?')) {
+          return;
         }
+        setData(normalizeData(parsed));
       } catch (_) {
         alert('El archivo JSON no es válido.');
       }
@@ -623,341 +595,311 @@ export default function App() {
     e.target.value = '';
   };
 
-  const handleResetAll = () => {
-    if (
-      !window.confirm(
-        'ATENCIÓN: ¿Seguro que quieres reiniciar todos los datos contables del hogar?'
-      )
-    )
-      return;
-    setState(INITIAL_STATE);
-  };
+  // Comparison rows (all months present in data.months + selectedMonth)
+  const comparisonRows = useMemo(() => {
+    const keys = Array.from(new Set([...Object.keys(data.months || {}), selectedMonth])).sort();
+    return keys.map((ym) => {
+      const m = data.months?.[ym] || DEFAULT_MONTH_DATA();
+      const inc = (m.income || []).reduce((s, r) => s + (Number(r.total) || 0), 0);
+      const exp = (m.expense || []).reduce((s, r) => s + (Number(r.total) || 0), 0);
+      const sav = inc - exp;
 
-  // --- Export by Date Range (CSV w/ BOM + Printable PDF) ---
-  const rangeReport = useMemo(() => {
-    const rows = [];
-    const comparisons = [];
-    let totalInc = 0;
-    let totalExp = 0;
+      const comp = m.comparison || DEFAULT_MONTH_DATA().comparison;
+      const paperExp = parseFloat(String(comp.paperExpense || '0').replace(',', '.')) || 0;
+      const paperSav = parseFloat(String(comp.paperSavings || '0').replace(',', '.')) || 0;
+      const bankExp = comp.bankExpenseManual
+        ? parseFloat(String(comp.bankExpense || '0').replace(',', '.')) || 0
+        : exp;
+      const bankSav = comp.bankSavingsManual
+        ? parseFloat(String(comp.bankSavings || '0').replace(',', '.')) || 0
+        : sav;
 
-    const sortedMonths = Object.keys(state.months).sort();
-    sortedMonths.forEach((mk) => {
-      const m = getMonthData(state, mk);
-      const [y, mo] = mk.split('-');
-      let monthIncluded = false;
-
-      m.incomes.forEach((it) => {
-        const dateStr = `${y}-${mo}-${String(it.day).padStart(2, '0')}`;
-        if (dateStr >= exportStart && dateStr <= exportEnd) {
-          rows.push({ date: dateStr, section: 'Ingreso', category: '-', ...it });
-          totalInc += Number(it.total) || 0;
-          monthIncluded = true;
-        }
-      });
-
-      m.expenses.forEach((it) => {
-        const dateStr = `${y}-${mo}-${String(it.day).padStart(2, '0')}`;
-        if (dateStr >= exportStart && dateStr <= exportEnd) {
-          rows.push({ date: dateStr, section: 'Gasto', category: it.category || '-', ...it });
-          totalExp += Number(it.total) || 0;
-          monthIncluded = true;
-        }
-      });
-
-      m.saldoItems.forEach((it) => {
-        const dateStr = `${y}-${mo}-${String(it.day).padStart(2, '0')}`;
-        if (dateStr >= exportStart && dateStr <= exportEnd) {
-          rows.push({ date: dateStr, section: 'Saldo', category: '-', ...it });
-          monthIncluded = true;
-        }
-      });
-
-      if (monthIncluded || (mk >= exportStart.slice(0, 7) && mk <= exportEnd.slice(0, 7))) {
-        const autoE = m.expenses.reduce((s, x) => s + (Number(x.total) || 0), 0);
-        const autoI = m.incomes.reduce((s, x) => s + (Number(x.total) || 0), 0);
-        const autoS = autoI - autoE;
-        const bankE =
-          m.comparison.bankExpenseOverride !== null
-            ? Number(m.comparison.bankExpenseOverride)
-            : autoE;
-        const bankS =
-          m.comparison.bankSavingsOverride !== null
-            ? Number(m.comparison.bankSavingsOverride)
-            : autoS;
-        const paperE = m.comparison.paperExpense !== '' ? Number(m.comparison.paperExpense) : 0;
-        const paperS = m.comparison.paperSavings !== '' ? Number(m.comparison.paperSavings) : 0;
-
-        comparisons.push({
-          month: mk,
-          paperExpense: paperE,
-          bankExpense: bankE,
-          diffExpense: paperE - bankE,
-          paperSavings: paperS,
-          bankSavings: bankS,
-          diffSavings: paperS - bankS,
-          notes: m.comparison.notes || '',
-        });
-      }
+      return {
+        ym,
+        paperExp,
+        bankExp,
+        diffExp: paperExp - bankExp,
+        paperSav,
+        bankSav,
+        diffSav: paperSav - bankSav,
+        notes: comp.notes || '',
+      };
     });
+  }, [data.months, selectedMonth]);
 
-    rows.sort((a, b) => a.date.localeCompare(b.date));
-    return { rows, comparisons, totalInc, totalExp, saldo: totalInc - totalExp };
-  }, [state, exportStart, exportEnd]);
+  // Report rows for selected date range
+  const rawReportRows = useMemo(() => {
+    const rows = [];
+    const monthsEntries = Object.entries(data.months || {}).sort(([a], [b]) => a.localeCompare(b));
 
-  const handleExportCSV = () => {
-    const sep = ';';
-    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const lines = [
-      `REPORTE CONTABLE DEL HOGAR (${exportStart} a ${exportEnd})`,
-      '',
-      ['Fecha', 'Apartado', 'Subapartado', 'Concepto', 'Día', 'Cantidad', 'Total (€)'].map(esc).join(sep),
-      ...rangeReport.rows.map((r) =>
+    for (const [ym, m] of monthsEntries) {
+      const padDay = (d) => String(Math.min(31, Math.max(1, parseInt(d, 10) || 1))).padStart(2, '0');
+
+      for (const r of m.income || []) {
+        const date = `${ym}-${padDay(r.day)}`;
+        if (date >= rangeStart && date <= rangeEnd) {
+          rows.push({
+            id: r.id,
+            date,
+            section: 'Ingreso',
+            subcategory: '-',
+            concept: r.concept,
+            qty: Number(r.qty) || 1,
+            total: Number(r.total) || 0,
+          });
+        }
+      }
+      for (const r of m.expense || []) {
+        const date = `${ym}-${padDay(r.day)}`;
+        if (date >= rangeStart && date <= rangeEnd) {
+          rows.push({
+            id: r.id,
+            date,
+            section: 'Gasto',
+            subcategory: r.subcategory || 'Sin subapartado',
+            concept: r.concept,
+            qty: Number(r.qty) || 1,
+            total: Number(r.total) || 0,
+          });
+        }
+      }
+      for (const r of m.balanceItems || []) {
+        const date = `${ym}-${padDay(r.day)}`;
+        if (date >= rangeStart && date <= rangeEnd) {
+          rows.push({
+            id: r.id,
+            date,
+            section: 'Saldo',
+            subcategory: '-',
+            concept: r.concept,
+            qty: Number(r.qty) || 1,
+            total: Number(r.total) || 0,
+          });
+        }
+      }
+    }
+    return rows;
+  }, [data.months, rangeStart, rangeEnd]);
+
+  // Sorted report rows before export
+  const sortedReportRows = useMemo(() => {
+    const list = [...rawReportRows];
+    list.sort((a, b) => {
+      let cmp = 0;
+      if (reportSortBy === 'date') {
+        cmp = a.date.localeCompare(b.date);
+      } else if (reportSortBy === 'section') {
+        cmp = a.section.localeCompare(b.section, 'es', { sensitivity: 'base' });
+      } else if (reportSortBy === 'subcategory') {
+        cmp = a.subcategory.localeCompare(b.subcategory, 'es', { sensitivity: 'base' });
+      } else {
+        cmp = a.concept.localeCompare(b.concept, 'es', { sensitivity: 'base' });
+      }
+      if (cmp === 0) cmp = a.date.localeCompare(b.date);
+      return reportSortDir === 'asc' ? cmp : -cmp;
+    });
+    return list;
+  }, [rawReportRows, reportSortBy, reportSortDir]);
+
+  // Totals by section & subcategory for report
+  const reportTotals = useMemo(() => {
+    const bySection = { Ingreso: 0, Gasto: 0, Saldo: 0 };
+    const subMap = {};
+
+    for (const r of sortedReportRows) {
+      bySection[r.section] = (bySection[r.section] || 0) + (Number(r.total) || 0);
+      if (r.section === 'Gasto') {
+        const key = r.subcategory || 'Sin subapartado';
+        subMap[key] = (subMap[key] || 0) + (Number(r.total) || 0);
+      }
+    }
+
+    const bySubcategory = Object.entries(subMap)
+      .map(([name, total]) => ({ name, total }))
+      .sort((a, b) => b.total - a.total);
+
+    return {
+      bySection,
+      net: (bySection.Ingreso || 0) - (bySection.Gasto || 0),
+      bySubcategory,
+    };
+  }, [sortedReportRows]);
+
+  const handleExportCsv = () => {
+    const lines = [];
+    lines.push(['Fecha', 'Apartado', 'Subapartado', 'Concepto', 'Cant.', 'Total'].map(csvEscape).join(';'));
+
+    for (const r of sortedReportRows) {
+      lines.push(
         [
           r.date,
           r.section,
-          r.category,
+          r.subcategory,
           r.concept,
-          r.day,
-          String(r.quantity).replace('.', ','),
+          String(r.qty).replace('.', ','),
           Number(r.total).toFixed(2).replace('.', ','),
         ]
-          .map(esc)
-          .join(sep)
-      ),
-      '',
-      ['TOTAL INGRESOS', Number(rangeReport.totalInc).toFixed(2).replace('.', ',')].map(esc).join(sep),
-      ['TOTAL GASTOS', Number(rangeReport.totalExp).toFixed(2).replace('.', ',')].map(esc).join(sep),
-      ['SALDO NETO', Number(rangeReport.saldo).toFixed(2).replace('.', ',')].map(esc).join(sep),
-      '',
-      'COMPARATIVA PAPEL VS BANCO',
-      [
-        'Mes',
-        'Gasto Papel (€)',
-        'Gasto Banco (€)',
-        'Dif. Gasto (€)',
-        'Ahorro Papel (€)',
-        'Ahorro Banco (€)',
-        'Dif. Ahorro (€)',
-        'Notas',
-      ]
-        .map(esc)
-        .join(sep),
-      ...rangeReport.comparisons.map((c) =>
-        [
-          c.month,
-          c.paperExpense.toFixed(2).replace('.', ','),
-          c.bankExpense.toFixed(2).replace('.', ','),
-          c.diffExpense.toFixed(2).replace('.', ','),
-          c.paperSavings.toFixed(2).replace('.', ','),
-          c.bankSavings.toFixed(2).replace('.', ','),
-          c.diffSavings.toFixed(2).replace('.', ','),
-          c.notes,
-        ]
-          .map(esc)
-          .join(sep)
-      ),
-    ];
+          .map(csvEscape)
+          .join(';')
+      );
+    }
 
-    // UTF-8 con BOM para que Excel abra tildes y símbolo € correctamente
-    const csvContent = '\uFEFF' + lines.join('\r\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    lines.push('');
+    lines.push(['RESUMEN POR APARTADO', 'Total'].map(csvEscape).join(';'));
+    for (const [sec, val] of Object.entries(reportTotals.bySection)) {
+      lines.push([sec, Number(val).toFixed(2).replace('.', ',')].map(csvEscape).join(';'));
+    }
+
+    lines.push('');
+    lines.push(['RESUMEN POR SUBAPARTADO (GASTOS)', 'Total'].map(csvEscape).join(';'));
+    for (const item of reportTotals.bySubcategory) {
+      lines.push([item.name, Number(item.total).toFixed(2).replace('.', ',')].map(csvEscape).join(';'));
+    }
+
+    const bom = '\uFEFF';
+    const blob = new Blob([bom + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `contabilidad-hogar-${exportStart}_${exportEnd}.csv`;
+    a.download = `informe-contable-${rangeStart}-a-${rangeEnd}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  // --- If Supabase env vars are missing ---
-  if (!isSupabaseConfigured) {
-    return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-3">
-          <div className="flex items-center gap-2 text-amber-400">
-            <AlertCircle className="w-5 h-5" />
-            <h1 className="font-bold text-lg">Configuración pendiente</h1>
-          </div>
-          <p className="text-sm text-slate-300">
-            Faltan las variables de entorno <code>VITE_SUPABASE_URL</code> y{' '}
-            <code>VITE_SUPABASE_ANON_KEY</code>. Revisa el archivo <code>.env.example</code> o los
-            Secrets de GitHub Actions.
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  // --- Loading auth ---
   if (authLoading) {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center text-slate-500 text-sm">
-        Verificando sesión segura...
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 text-sm">
+        Cargando sesión...
       </div>
     );
   }
 
-  // --- LOGIN SCREEN (no data loaded or shown) ---
-  if (!session) {
+  if (!hasSupabaseConfig || !session) {
     return (
-      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
-        <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-sm p-6 space-y-5">
-          <div className="flex items-center gap-3">
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
+        <form
+          onSubmit={handleLogin}
+          className="w-full max-w-sm rounded-2xl bg-white border border-slate-200 p-6 space-y-4 shadow-sm"
+        >
+          <div className="flex items-center gap-2.5">
             <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
-              <Lock className="w-5 h-5" />
+              <Wallet className="w-5 h-5" />
             </div>
             <div>
-              <h1 className="font-bold text-lg text-slate-900">Contabilidad del Hogar</h1>
-              <p className="text-xs text-slate-500">Acceso privado · Espacio protegido</p>
+              <h1 className="font-bold text-lg">Contabilidad del Hogar</h1>
+              <p className="text-xs text-slate-500">Acceso privado · finanzas.manuela</p>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 text-xs font-medium">
-            <button
-              type="button"
-              onClick={() => setAuthMode('password')}
-              className={`py-1.5 rounded-lg ${
-                authMode === 'password' ? 'bg-white shadow-sm text-slate-900' : 'text-slate-500'
-              }`}
-            >
-              Email y contraseña
-            </button>
-            <button
-              type="button"
-              onClick={() => setAuthMode('magic')}
-              className={`py-1.5 rounded-lg ${
-                authMode === 'magic' ? 'bg-white shadow-sm text-slate-900' : 'text-slate-500'
-              }`}
-            >
-              Magic Link
-            </button>
-          </div>
+          {!hasSupabaseConfig && (
+            <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-xl p-3">
+              Falta configurar las variables de Supabase en el entorno.
+            </p>
+          )}
 
-          <form onSubmit={handleLogin} className="space-y-3 text-sm">
+          {authError && (
+            <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-3">
+              {authError}
+            </p>
+          )}
+
+          <div className="space-y-3 text-sm">
             <div>
               <label className="block text-xs text-slate-500 mb-1">Correo electrónico</label>
               <input
                 type="email"
                 required
-                value={authEmail}
-                onChange={(e) => setAuthEmail(e.target.value)}
-                placeholder="correo@hogar.com"
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="manuelafeixoo@gmail.com"
+                className="w-full px-3 py-2 rounded-xl border border-slate-300"
               />
             </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Contraseña</label>
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-300"
+              />
+            </div>
+          </div>
 
-            {authMode === 'password' && (
-              <div>
-                <label className="block text-xs text-slate-500 mb-1">Contraseña</label>
-                <input
-                  type="password"
-                  required
-                  value={authPassword}
-                  onChange={(e) => setAuthPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                />
-              </div>
-            )}
-
-            {authError && (
-              <p className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg p-2">
-                {authError}
-              </p>
-            )}
-            {authMsg && (
-              <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg p-2">
-                {authMsg}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold flex items-center justify-center gap-2"
-            >
-              {authMode === 'magic' ? <Mail className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
-              {authMode === 'magic' ? 'Enviar enlace de acceso' : 'Iniciar sesión'}
-            </button>
-          </form>
-        </div>
+          <button
+            type="submit"
+            disabled={authBusy || !hasSupabaseConfig}
+            className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-semibold"
+          >
+            {authBusy ? 'Entrando...' : 'Iniciar sesión'}
+          </button>
+        </form>
       </div>
     );
   }
 
-  // --- Filtered expenses ---
-  const visibleExpenses =
-    expenseCategoryFilter === 'all'
-      ? currentMonth.expenses
-      : currentMonth.expenses.filter((x) => x.category === expenseCategoryFilter);
+  const filteredExpenses =
+    expenseFilterSub === 'ALL'
+      ? monthObj.expense
+      : monthObj.expense.filter((r) => r.subcategory === expenseFilterSub);
 
-  // --- Comparison values ---
-  const bankExpenseVal =
-    currentMonth.comparison.bankExpenseOverride !== null
-      ? Number(currentMonth.comparison.bankExpenseOverride)
-      : effectiveExpenseTotal;
-  const bankSavingsVal =
-    currentMonth.comparison.bankSavingsOverride !== null
-      ? Number(currentMonth.comparison.bankSavingsOverride)
-      : effectiveSaldoTotal;
-  const paperExpenseVal =
-    currentMonth.comparison.paperExpense !== '' ? Number(currentMonth.comparison.paperExpense) : 0;
-  const paperSavingsVal =
-    currentMonth.comparison.paperSavings !== '' ? Number(currentMonth.comparison.paperSavings) : 0;
+  const maxSubTotal = Math.max(
+    1,
+    ...(reportTotals.bySubcategory.map((x) => x.total) || [1])
+  );
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
+    <div className="min-h-screen bg-slate-50 text-slate-900 pb-12">
       {/* Header */}
-      <header className="no-print sticky top-0 z-20 bg-white border-b border-slate-200 px-4 py-3">
-        <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+      <header className="sticky top-0 z-20 bg-white/95 backdrop-blur border-b border-slate-200 print:hidden">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
               <Wallet className="w-5 h-5" />
             </div>
             <div>
               <h1 className="font-bold text-base leading-tight">Contabilidad del Hogar</h1>
-              <p className="text-[11px] text-slate-500">
-                {session.user.email} ·{' '}
-                <span
-                  className={
-                    syncStatus === 'sincronizado'
-                      ? 'text-emerald-600 font-medium'
-                      : syncStatus === 'error'
-                      ? 'text-red-600 font-medium'
-                      : 'text-amber-600 font-medium'
-                  }
-                >
-                  {syncStatus === 'sincronizado'
-                    ? 'Sincronizado'
-                    : syncStatus === 'guardando'
-                    ? 'Guardando...'
-                    : syncStatus === 'error'
-                    ? 'Error de sincronización'
-                    : 'Conectando...'}
-                </span>
-              </p>
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-slate-500">{session.user.email}</span>
+                {syncStatus === 'synced' && (
+                  <span className="inline-flex items-center gap-1 text-emerald-600 font-medium">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> Sincronizado
+                  </span>
+                )}
+                {syncStatus === 'syncing' && (
+                  <span className="text-slate-500">Sincronizando...</span>
+                )}
+                {syncStatus === 'error' && (
+                  <span
+                    className="inline-flex items-center gap-1 text-rose-600 font-medium"
+                    title={syncMessage}
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5" /> Error de sincronización
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Month selector */}
-            <div className="flex items-center gap-1 bg-slate-100 rounded-xl px-1.5 py-1">
+          <div className="flex items-center gap-2">
+            <div className="flex items-center rounded-xl border border-slate-200 bg-slate-50 px-1 py-0.5">
               <button
                 type="button"
-                onClick={() => setSelectedMonth((m) => shiftMonthKey(m, -1))}
-                className="p-1 rounded-lg hover:bg-white"
+                onClick={() => setSelectedMonth((m) => shiftYm(m, -1))}
+                className="p-1.5 rounded-lg hover:bg-white"
+                title="Mes anterior"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
-              <input
-                type="month"
-                value={selectedMonth}
-                onChange={(e) => e.target.value && setSelectedMonth(e.target.value)}
-                className="text-xs font-semibold bg-transparent px-1 focus:outline-none"
-              />
+              <span className="px-2.5 text-sm font-semibold min-w-[92px] text-center">
+                {selectedMonth}
+              </span>
               <button
                 type="button"
-                onClick={() => setSelectedMonth((m) => shiftMonthKey(m, 1))}
-                className="p-1 rounded-lg hover:bg-white"
+                onClick={() => setSelectedMonth((m) => shiftYm(m, 1))}
+                className="p-1.5 rounded-lg hover:bg-white"
+                title="Mes siguiente"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>
@@ -965,65 +907,67 @@ export default function App() {
 
             <button
               type="button"
-              onClick={handleExportJSON}
-              title="Exportar copia JSON"
-              className="p-2 rounded-xl border border-slate-300 hover:bg-slate-100"
+              onClick={handleExportJson}
+              className="p-2 rounded-xl border border-slate-200 hover:bg-slate-100"
+              title="Exportar respaldo JSON"
             >
               <Download className="w-4 h-4" />
             </button>
-            <label
-              title="Importar copia JSON"
-              className="p-2 rounded-xl border border-slate-300 hover:bg-slate-100 cursor-pointer"
-            >
-              <Upload className="w-4 h-4" />
-              <input
-                type="file"
-                accept=".json,application/json"
-                onChange={handleImportJSON}
-                className="hidden"
-              />
-            </label>
             <button
               type="button"
-              onClick={handleResetAll}
-              title="Reiniciar datos"
-              className="p-2 rounded-xl border border-slate-300 hover:bg-red-50 text-red-600"
+              onClick={() => fileInputRef.current?.click()}
+              className="p-2 rounded-xl border border-slate-200 hover:bg-slate-100"
+              title="Importar respaldo JSON"
             >
-              <RotateCcw className="w-4 h-4" />
+              <Upload className="w-4 h-4" />
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={handleImportJson}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => loadFromSupabase(session)}
+              className="p-2 rounded-xl border border-slate-200 hover:bg-slate-100"
+              title="Forzar sincronización"
+            >
+              <RefreshCw className={`w-4 h-4 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
             </button>
             <button
               type="button"
               onClick={handleLogout}
-              title="Cerrar sesión"
-              className="px-3 py-1.5 rounded-xl border border-slate-300 hover:bg-slate-100 text-xs font-medium flex items-center gap-1.5"
+              className="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-100 text-xs font-medium flex items-center gap-1.5"
             >
-              <LogOut className="w-3.5 h-3.5" />
-              Salir
+              <LogOut className="w-4 h-4" /> Salir
             </button>
           </div>
         </div>
 
-        {/* Navigation tabs */}
-        <div className="max-w-6xl mx-auto flex gap-1.5 mt-3 overflow-x-auto">
+        {/* Navigation Tabs */}
+        <div className="max-w-6xl mx-auto px-4 pb-3 flex flex-wrap gap-2">
           {[
-            { id: 'contabilidad', label: 'Contabilidad mensual', icon: Wallet },
-            { id: 'comparativa', label: 'Comparativa Papel vs. Banco', icon: Scale },
-            { id: 'categorias', label: 'Subapartados de Gastos', icon: Tag },
-            { id: 'exportar', label: 'Exportar (CSV / PDF)', icon: FileSpreadsheet },
+            { id: 'monthly', label: 'Contabilidad mensual', icon: Receipt },
+            { id: 'comparison', label: 'Comparativa Papel vs. Banco', icon: Scale },
+            { id: 'subcategories', label: 'Subapartados de Gastos', icon: Tags },
+            { id: 'export', label: 'Exportar (CSV / PDF)', icon: FileSpreadsheet },
           ].map((t) => {
             const Icon = t.icon;
+            const active = activeTab === t.id;
             return (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setActiveTab(t.id)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 shrink-0 ${
-                  activeTab === t.id
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                className={`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                  active
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" />
+                <Icon className="w-4 h-4" />
                 {t.label}
               </button>
             );
@@ -1031,207 +975,219 @@ export default function App() {
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto p-4 space-y-6">
-        {/* TAB 1: CONTABILIDAD MENSUAL */}
-        {activeTab === 'contabilidad' && (
+      <main className="max-w-6xl mx-auto px-4 pt-6 space-y-6">
+        {/* TAB 1: MONTHLY ACCOUNTING */}
+        {activeTab === 'monthly' && (
           <>
-            {/* Summary cards with manual override indicator */}
-            <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              {/* Ingresos Card */}
-              <div className="p-4 rounded-2xl bg-white border border-slate-200 space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-slate-500">
+            {/* KPIs */}
+            <section className="grid grid-cols-1 md:grid-cols-3 gap-4 print:hidden">
+              <div className="rounded-2xl bg-white border border-slate-200 p-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-500">
                     Total Ingresos ({formatMonthLabel(selectedMonth)})
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setManualOverride('incomeTotal', effectiveIncomeTotal)}
-                    className="text-[11px] text-emerald-600 hover:underline flex items-center gap-1"
-                  >
-                    <Pencil className="w-3 h-3" /> Ajustar
-                  </button>
-                </div>
-                <p className="text-2xl font-bold text-emerald-600">{eur(effectiveIncomeTotal)}</p>
-                {currentMonth.overrides.incomeTotal !== null && (
-                  <div className="flex items-center justify-between text-[11px] text-amber-700 bg-amber-50 px-2 py-1 rounded-lg">
-                    <span>Ajuste manual (Auto: {eur(autoIncomeTotal)})</span>
+                  <div className="flex items-center gap-2">
+                    {monthObj.manualTotals.income !== null && (
+                      <button
+                        type="button"
+                        onClick={() => resetManualTotal('income')}
+                        className="text-slate-400 hover:text-slate-700 underline"
+                      >
+                        Auto
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => clearOverride('incomeTotal')}
-                      className="underline font-semibold"
+                      onClick={() => adjustManualTotal('income')}
+                      className="text-emerald-600 font-medium hover:underline"
                     >
-                      Volver a auto
+                      Ajustar
                     </button>
                   </div>
-                )}
+                </div>
+                <p className="text-2xl font-bold text-emerald-600 mt-1">{eur(totalIncome)}</p>
               </div>
 
-              {/* Gastos Card */}
-              <div className="p-4 rounded-2xl bg-white border border-slate-200 space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-slate-500">
+              <div className="rounded-2xl bg-white border border-slate-200 p-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-500">
                     Total Gastos ({formatMonthLabel(selectedMonth)})
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setManualOverride('expenseTotal', effectiveExpenseTotal)}
-                    className="text-[11px] text-rose-600 hover:underline flex items-center gap-1"
-                  >
-                    <Pencil className="w-3 h-3" /> Ajustar
-                  </button>
-                </div>
-                <p className="text-2xl font-bold text-rose-600">{eur(effectiveExpenseTotal)}</p>
-                {currentMonth.overrides.expenseTotal !== null && (
-                  <div className="flex items-center justify-between text-[11px] text-amber-700 bg-amber-50 px-2 py-1 rounded-lg">
-                    <span>Ajuste manual (Auto: {eur(autoExpenseTotal)})</span>
+                  <div className="flex items-center gap-2">
+                    {monthObj.manualTotals.expense !== null && (
+                      <button
+                        type="button"
+                        onClick={() => resetManualTotal('expense')}
+                        className="text-slate-400 hover:text-slate-700 underline"
+                      >
+                        Auto
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => clearOverride('expenseTotal')}
-                      className="underline font-semibold"
+                      onClick={() => adjustManualTotal('expense')}
+                      className="text-rose-600 font-medium hover:underline"
                     >
-                      Volver a auto
+                      Ajustar
                     </button>
                   </div>
-                )}
+                </div>
+                <p className="text-2xl font-bold text-rose-600 mt-1">{eur(totalExpense)}</p>
               </div>
 
-              {/* Saldo Card */}
-              <div className="p-4 rounded-2xl bg-white border border-slate-200 space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-slate-500">
-                    Saldo del mes (Ingresos - Gastos)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setManualOverride('saldoTotal', effectiveSaldoTotal)}
-                    className="text-[11px] text-indigo-600 hover:underline flex items-center gap-1"
-                  >
-                    <Pencil className="w-3 h-3" /> Ajustar
-                  </button>
-                </div>
-                <p
-                  className={`text-2xl font-bold ${
-                    effectiveSaldoTotal >= 0 ? 'text-indigo-600' : 'text-red-600'
-                  }`}
-                >
-                  {eur(effectiveSaldoTotal)}
-                </p>
-                <p className="text-[11px] text-slate-400">
-                  Sin arrastre del mes anterior
-                </p>
-                {currentMonth.overrides.saldoTotal !== null && (
-                  <div className="flex items-center justify-between text-[11px] text-amber-700 bg-amber-50 px-2 py-1 rounded-lg">
-                    <span>Ajuste manual (Auto: {eur(autoSaldoTotal)})</span>
+              <div className="rounded-2xl bg-white border border-slate-200 p-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-500">Saldo del mes (Ingresos - Gastos)</span>
+                  <div className="flex items-center gap-2">
+                    {monthObj.manualTotals.balance !== null && (
+                      <button
+                        type="button"
+                        onClick={() => resetManualTotal('balance')}
+                        className="text-slate-400 hover:text-slate-700 underline"
+                      >
+                        Auto
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => clearOverride('saldoTotal')}
-                      className="underline font-semibold"
+                      onClick={() => adjustManualTotal('balance')}
+                      className="text-indigo-600 font-medium hover:underline"
                     >
-                      Volver a auto
+                      Ajustar
                     </button>
                   </div>
-                )}
+                </div>
+                <p className="text-2xl font-bold text-indigo-600 mt-1">{eur(totalBalance)}</p>
+                <p className="text-[11px] text-slate-400 mt-0.5">Sin arrastre del mes anterior</p>
               </div>
             </section>
 
-            {/* Section 1: INGRESOS */}
-            <section className="p-4 rounded-2xl bg-white border border-slate-200 space-y-3">
-              <h2 className="font-bold text-sm text-emerald-700">1. Ingresos</h2>
+            {/* 1. Ingresos */}
+            <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4">
+              <h2 className="font-bold text-emerald-700">1. Ingresos</h2>
               <form
-                onSubmit={(e) => handleAddItem('incomes', e)}
-                className="grid grid-cols-1 sm:grid-cols-12 gap-2 text-sm"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  addItem('income', incomeForm, () =>
+                    setIncomeForm({ concept: '', day: '1', qty: '1', total: '' })
+                  );
+                }}
+                className="grid grid-cols-1 sm:grid-cols-12 gap-2"
               >
                 <input
                   type="text"
                   required
+                  value={incomeForm.concept}
+                  onChange={(e) => setIncomeForm((f) => ({ ...f, concept: e.target.value }))}
                   placeholder="Concepto"
-                  value={incForm.concept}
-                  onChange={(e) => setIncForm({ ...incForm, concept: e.target.value })}
-                  className="sm:col-span-5 px-3 py-1.5 rounded-xl border border-slate-300"
+                  className="sm:col-span-6 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <input
                   type="number"
                   min="1"
                   max="31"
-                  placeholder="Día"
-                  value={incForm.day}
-                  onChange={(e) => setIncForm({ ...incForm, day: e.target.value })}
-                  className="sm:col-span-2 px-3 py-1.5 rounded-xl border border-slate-300"
+                  value={incomeForm.day}
+                  onChange={(e) => setIncomeForm((f) => ({ ...f, day: e.target.value }))}
+                  className="sm:col-span-2 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <input
                   type="number"
-                  step="0.01"
-                  placeholder="Cantidad"
-                  value={incForm.quantity}
-                  onChange={(e) => setIncForm({ ...incForm, quantity: e.target.value })}
-                  className="sm:col-span-2 px-3 py-1.5 rounded-xl border border-slate-300"
+                  min="1"
+                  step="any"
+                  value={incomeForm.qty}
+                  onChange={(e) => setIncomeForm((f) => ({ ...f, qty: e.target.value }))}
+                  className="sm:col-span-1 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <input
                   type="number"
                   step="0.01"
                   required
+                  value={incomeForm.total}
+                  onChange={(e) => setIncomeForm((f) => ({ ...f, total: e.target.value }))}
                   placeholder="Total (€)"
-                  value={incForm.total}
-                  onChange={(e) => setIncForm({ ...incForm, total: e.target.value })}
-                  className="sm:col-span-2 px-3 py-1.5 rounded-xl border border-slate-300"
+                  className="sm:col-span-2 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <button
                   type="submit"
-                  className="sm:col-span-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl flex items-center justify-center py-1.5"
+                  className="sm:col-span-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center py-2"
                 >
                   <Plus className="w-4 h-4" />
                 </button>
               </form>
 
-              <ItemsTable
-                section="incomes"
-                items={currentMonth.incomes}
-                editingItem={editingItem}
-                setEditingItem={setEditingItem}
-                startEditItem={startEditItem}
-                saveEditItem={saveEditItem}
-                handleDeleteItem={handleDeleteItem}
-              />
+              <div className="divide-y divide-slate-100 text-sm">
+                {monthObj.income.map((r) => (
+                  <div key={r.id} className="py-2.5 flex items-center justify-between gap-3">
+                    <span className="font-medium">{r.concept}</span>
+                    <div className="flex items-center gap-6">
+                      <span className="text-slate-400 text-xs">{r.day}</span>
+                      <span className="text-slate-500 text-xs">{r.qty}</span>
+                      <span className="font-bold min-w-[90px] text-right">{eur(r.total)}</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => startEditItem('income', r)}
+                          className="p-1 text-slate-400 hover:text-slate-700"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteItem('income', r.id)}
+                          className="p-1 text-rose-400 hover:text-rose-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </section>
 
-            {/* Section 2: GASTOS */}
-            <section className="p-4 rounded-2xl bg-white border border-slate-200 space-y-3">
+            {/* 2. Gastos */}
+            <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-bold text-sm text-rose-700">2. Gastos</h2>
+                <h2 className="font-bold text-rose-600">2. Gastos</h2>
                 <select
-                  value={expenseCategoryFilter}
-                  onChange={(e) => setExpenseCategoryFilter(e.target.value)}
-                  className="text-xs px-2.5 py-1 rounded-lg border border-slate-300 bg-white"
+                  value={expenseFilterSub}
+                  onChange={(e) => setExpenseFilterSub(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs bg-white"
                 >
-                  <option value="all">Todos los subapartados</option>
-                  {state.categories.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
+                  <option value="ALL">Todos los subapartados</option>
+                  {data.subcategories.map((sub) => (
+                    <option key={sub} value={sub}>
+                      {sub}
                     </option>
                   ))}
                 </select>
               </div>
 
               <form
-                onSubmit={(e) => handleAddItem('expenses', e)}
-                className="grid grid-cols-1 sm:grid-cols-12 gap-2 text-sm"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  addItem('expense', expenseForm, () =>
+                    setExpenseForm((f) => ({ ...f, concept: '', day: '1', qty: '1', total: '' }))
+                  );
+                }}
+                className="grid grid-cols-1 sm:grid-cols-12 gap-2"
               >
                 <input
                   type="text"
                   required
+                  value={expenseForm.concept}
+                  onChange={(e) => setExpenseForm((f) => ({ ...f, concept: e.target.value }))}
                   placeholder="Concepto"
-                  value={expForm.concept}
-                  onChange={(e) => setExpForm({ ...expForm, concept: e.target.value })}
-                  className="sm:col-span-3 px-3 py-1.5 rounded-xl border border-slate-300"
+                  className="sm:col-span-4 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <select
-                  value={expForm.category}
-                  onChange={(e) => setExpForm({ ...expForm, category: e.target.value })}
-                  className="sm:col-span-3 px-3 py-1.5 rounded-xl border border-slate-300 bg-white"
+                  value={expenseForm.subcategory}
+                  onChange={(e) => setExpenseForm((f) => ({ ...f, subcategory: e.target.value }))}
+                  className="sm:col-span-3 px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
                 >
-                  {state.categories.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
+                  {data.subcategories.map((sub) => (
+                    <option key={sub} value={sub}>
+                      {sub}
                     </option>
                   ))}
                 </select>
@@ -1239,347 +1195,370 @@ export default function App() {
                   type="number"
                   min="1"
                   max="31"
-                  placeholder="Día"
-                  value={expForm.day}
-                  onChange={(e) => setExpForm({ ...expForm, day: e.target.value })}
-                  className="sm:col-span-1 px-2 py-1.5 rounded-xl border border-slate-300"
+                  value={expenseForm.day}
+                  onChange={(e) => setExpenseForm((f) => ({ ...f, day: e.target.value }))}
+                  className="sm:col-span-1 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <input
                   type="number"
-                  step="0.01"
-                  placeholder="Cant."
-                  value={expForm.quantity}
-                  onChange={(e) => setExpForm({ ...expForm, quantity: e.target.value })}
-                  className="sm:col-span-2 px-3 py-1.5 rounded-xl border border-slate-300"
+                  min="1"
+                  step="any"
+                  value={expenseForm.qty}
+                  onChange={(e) => setExpenseForm((f) => ({ ...f, qty: e.target.value }))}
+                  className="sm:col-span-1 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <input
                   type="number"
                   step="0.01"
                   required
+                  value={expenseForm.total}
+                  onChange={(e) => setExpenseForm((f) => ({ ...f, total: e.target.value }))}
                   placeholder="Total (€)"
-                  value={expForm.total}
-                  onChange={(e) => setExpForm({ ...expForm, total: e.target.value })}
-                  className="sm:col-span-2 px-3 py-1.5 rounded-xl border border-slate-300"
+                  className="sm:col-span-2 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <button
                   type="submit"
-                  className="sm:col-span-1 bg-rose-600 hover:bg-rose-700 text-white rounded-xl flex items-center justify-center py-1.5"
+                  className="sm:col-span-1 rounded-xl bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center py-2"
                 >
                   <Plus className="w-4 h-4" />
                 </button>
               </form>
 
-              <ItemsTable
-                section="expenses"
-                showCategory
-                categories={state.categories}
-                items={visibleExpenses}
-                editingItem={editingItem}
-                setEditingItem={setEditingItem}
-                startEditItem={startEditItem}
-                saveEditItem={saveEditItem}
-                handleDeleteItem={handleDeleteItem}
-              />
+              <div className="divide-y divide-slate-100 text-sm">
+                {filteredExpenses.map((r) => (
+                  <div key={r.id} className="py-2.5 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <span className="font-medium">{r.concept}</span>
+                      <span className="px-2 py-0.5 rounded-full text-[11px] bg-slate-100 text-slate-600">
+                        {r.subcategory}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-6">
+                      <span className="text-slate-400 text-xs">{r.day}</span>
+                      <span className="text-slate-500 text-xs">{r.qty}</span>
+                      <span className="font-bold min-w-[90px] text-right">{eur(r.total)}</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => startEditItem('expense', r)}
+                          className="p-1 text-slate-400 hover:text-slate-700"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteItem('expense', r.id)}
+                          className="p-1 text-rose-400 hover:text-rose-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </section>
 
-            {/* Section 3: SALDO (Apuntes editables del apartado) */}
-            <section className="p-4 rounded-2xl bg-white border border-slate-200 space-y-3">
+            {/* 3. Saldo */}
+            <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4">
               <div className="flex items-center justify-between">
-                <h2 className="font-bold text-sm text-indigo-700">3. Saldo (Apuntes / Ajustes)</h2>
-                <span className="text-xs font-semibold text-indigo-600">
-                  Saldo calculado del mes: {eur(effectiveSaldoTotal)}
+                <h2 className="font-bold text-indigo-600">3. Saldo (Apuntes / Ajustes)</h2>
+                <span className="text-xs text-indigo-600 font-medium">
+                  Saldo calculado del mes: {eur(calcBalance)}
                 </span>
               </div>
 
               <form
-                onSubmit={(e) => handleAddItem('saldoItems', e)}
-                className="grid grid-cols-1 sm:grid-cols-12 gap-2 text-sm"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  addItem('balanceItems', balanceForm, () =>
+                    setBalanceForm({ concept: '', day: '1', qty: '1', total: '' })
+                  );
+                }}
+                className="grid grid-cols-1 sm:grid-cols-12 gap-2"
               >
                 <input
                   type="text"
                   required
+                  value={balanceForm.concept}
+                  onChange={(e) => setBalanceForm((f) => ({ ...f, concept: e.target.value }))}
                   placeholder="Concepto"
-                  value={salForm.concept}
-                  onChange={(e) => setSalForm({ ...salForm, concept: e.target.value })}
-                  className="sm:col-span-5 px-3 py-1.5 rounded-xl border border-slate-300"
+                  className="sm:col-span-6 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <input
                   type="number"
                   min="1"
                   max="31"
-                  placeholder="Día"
-                  value={salForm.day}
-                  onChange={(e) => setSalForm({ ...salForm, day: e.target.value })}
-                  className="sm:col-span-2 px-3 py-1.5 rounded-xl border border-slate-300"
+                  value={balanceForm.day}
+                  onChange={(e) => setBalanceForm((f) => ({ ...f, day: e.target.value }))}
+                  className="sm:col-span-2 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <input
                   type="number"
-                  step="0.01"
-                  placeholder="Cantidad"
-                  value={salForm.quantity}
-                  onChange={(e) => setSalForm({ ...salForm, quantity: e.target.value })}
-                  className="sm:col-span-2 px-3 py-1.5 rounded-xl border border-slate-300"
+                  min="1"
+                  step="any"
+                  value={balanceForm.qty}
+                  onChange={(e) => setBalanceForm((f) => ({ ...f, qty: e.target.value }))}
+                  className="sm:col-span-1 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <input
                   type="number"
                   step="0.01"
                   required
+                  value={balanceForm.total}
+                  onChange={(e) => setBalanceForm((f) => ({ ...f, total: e.target.value }))}
                   placeholder="Total (€)"
-                  value={salForm.total}
-                  onChange={(e) => setSalForm({ ...salForm, total: e.target.value })}
-                  className="sm:col-span-2 px-3 py-1.5 rounded-xl border border-slate-300"
+                  className="sm:col-span-2 px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
                 <button
                   type="submit"
-                  className="sm:col-span-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl flex items-center justify-center py-1.5"
+                  className="sm:col-span-1 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center py-2"
                 >
                   <Plus className="w-4 h-4" />
                 </button>
               </form>
 
-              <ItemsTable
-                section="saldoItems"
-                items={currentMonth.saldoItems}
-                editingItem={editingItem}
-                setEditingItem={setEditingItem}
-                startEditItem={startEditItem}
-                saveEditItem={saveEditItem}
-                handleDeleteItem={handleDeleteItem}
-              />
+              <div className="divide-y divide-slate-100 text-sm">
+                {monthObj.balanceItems.map((r) => (
+                  <div key={r.id} className="py-2.5 flex items-center justify-between gap-3">
+                    <span className="font-medium">{r.concept}</span>
+                    <div className="flex items-center gap-6">
+                      <span className="text-slate-400 text-xs">{r.day}</span>
+                      <span className="text-slate-500 text-xs">{r.qty}</span>
+                      <span className="font-bold min-w-[90px] text-right">{eur(r.total)}</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => startEditItem('balanceItems', r)}
+                          className="p-1 text-slate-400 hover:text-slate-700"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteItem('balanceItems', r.id)}
+                          className="p-1 text-rose-400 hover:text-rose-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </section>
           </>
         )}
 
-        {/* TAB 2: COMPARATIVA PAPEL VS BANCO */}
-        {activeTab === 'comparativa' && (
-          <section className="p-5 rounded-2xl bg-white border border-slate-200 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="font-bold text-base">
-                  Comparativa mensual: Papel vs. Banco ({formatMonthLabel(selectedMonth)})
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Los datos de banco se pre-rellenan automáticamente desde la contabilidad del mes.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  updateMonth(selectedMonth, (m) => ({
-                    ...m,
-                    comparison: {
-                      ...m.comparison,
-                      bankExpenseOverride: null,
-                      bankSavingsOverride: null,
-                    },
-                  }))
-                }
-                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-medium flex items-center gap-1.5"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
-                Recargar banco automático
-              </button>
-            </div>
+        {/* TAB 2: COMPARISON */}
+        {activeTab === 'comparison' && (
+          <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-5">
+            <h2 className="font-bold text-base">
+              Comparativa Papel vs. Banco ({selectedMonth})
+            </h2>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Gasto */}
-              <div className="p-4 rounded-xl border border-slate-200 space-y-3">
-                <h3 className="font-semibold text-sm text-rose-700">Gastos del mes</h3>
-                <div className="grid grid-cols-2 gap-3 text-sm">
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">Gasto papel (€)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={currentMonth.comparison.paperExpense}
-                      onChange={(e) =>
-                        updateMonth(selectedMonth, (m) => ({
-                          ...m,
-                          comparison: { ...m.comparison, paperExpense: e.target.value },
-                        }))
-                      }
-                      placeholder="0.00"
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">
-                      Gasto banco (€){' '}
-                      {currentMonth.comparison.bankExpenseOverride !== null ? '(manual)' : '(auto)'}
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={bankExpenseVal}
-                      onChange={(e) =>
-                        updateMonth(selectedMonth, (m) => ({
-                          ...m,
-                          comparison: {
-                            ...m.comparison,
-                            bankExpenseOverride: e.target.value === '' ? null : Number(e.target.value),
-                          },
-                        }))
-                      }
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300"
-                    />
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-lg bg-slate-50 flex justify-between text-xs font-semibold">
-                  <span>Diferencia (Papel - Banco):</span>
-                  <span
-                    className={
-                      Math.abs(paperExpenseVal - bankExpenseVal) < 0.01
-                        ? 'text-emerald-600'
-                        : 'text-amber-600'
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Gasto Papel (€)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={monthObj.comparison.paperExpense}
+                    onChange={(e) =>
+                      updateMonth((m) => ({
+                        ...m,
+                        comparison: { ...m.comparison, paperExpense: e.target.value },
+                      }))
                     }
-                  >
-                    {eur(paperExpenseVal - bankExpenseVal)}
-                  </span>
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Ahorro Papel (€)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={monthObj.comparison.paperSavings}
+                    onChange={(e) =>
+                      updateMonth((m) => ({
+                        ...m,
+                        comparison: { ...m.comparison, paperSavings: e.target.value },
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300"
+                  />
                 </div>
               </div>
 
-              {/* Ahorro */}
-              <div className="p-4 rounded-xl border border-slate-200 space-y-3">
-                <h3 className="font-semibold text-sm text-indigo-700">Ahorro del mes</h3>
-                <div className="grid grid-cols-2 gap-3 text-sm">
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">Ahorro papel (€)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={currentMonth.comparison.paperSavings}
-                      onChange={(e) =>
-                        updateMonth(selectedMonth, (m) => ({
-                          ...m,
-                          comparison: { ...m.comparison, paperSavings: e.target.value },
-                        }))
-                      }
-                      placeholder="0.00"
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-500 mb-1">
-                      Ahorro banco (€){' '}
-                      {currentMonth.comparison.bankSavingsOverride !== null ? '(manual)' : '(auto)'}
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={bankSavingsVal}
-                      onChange={(e) =>
-                        updateMonth(selectedMonth, (m) => ({
-                          ...m,
-                          comparison: {
-                            ...m.comparison,
-                            bankSavingsOverride: e.target.value === '' ? null : Number(e.target.value),
-                          },
-                        }))
-                      }
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300"
-                    />
-                  </div>
-                </div>
-                <div className="p-2.5 rounded-lg bg-slate-50 flex justify-between text-xs font-semibold">
-                  <span>Diferencia (Papel - Banco):</span>
-                  <span
-                    className={
-                      Math.abs(paperSavingsVal - bankSavingsVal) < 0.01
-                        ? 'text-emerald-600'
-                        : 'text-amber-600'
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">
+                    Gasto Banco (€) {monthObj.comparison.bankExpenseManual ? '(Manual)' : '(Auto)'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={
+                      monthObj.comparison.bankExpenseManual
+                        ? monthObj.comparison.bankExpense
+                        : calcExpense.toFixed(2)
                     }
-                  >
-                    {eur(paperSavingsVal - bankSavingsVal)}
-                  </span>
+                    onChange={(e) =>
+                      updateMonth((m) => ({
+                        ...m,
+                        comparison: {
+                          ...m.comparison,
+                          bankExpense: e.target.value,
+                          bankExpenseManual: true,
+                        },
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">
+                    Ahorro Banco (€) {monthObj.comparison.bankSavingsManual ? '(Manual)' : '(Auto)'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={
+                      monthObj.comparison.bankSavingsManual
+                        ? monthObj.comparison.bankSavings
+                        : calcBalance.toFixed(2)
+                    }
+                    onChange={(e) =>
+                      updateMonth((m) => ({
+                        ...m,
+                        comparison: {
+                          ...m.comparison,
+                          bankSavings: e.target.value,
+                          bankSavingsManual: true,
+                        },
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300"
+                  />
                 </div>
               </div>
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-500 mb-1">
-                Notas para explicar descuadres
-              </label>
-              <textarea
-                rows={4}
-                value={currentMonth.comparison.notes}
+              <label className="block text-xs text-slate-500 mb-1">Notas</label>
+              <input
+                type="text"
+                value={monthObj.comparison.notes}
                 onChange={(e) =>
-                  updateMonth(selectedMonth, (m) => ({
+                  updateMonth((m) => ({
                     ...m,
                     comparison: { ...m.comparison, notes: e.target.value },
                   }))
                 }
-                placeholder="Ej. Un recibo domiciliado pasó el día 2 del mes siguiente..."
+                placeholder="Motivo de diferencias..."
                 className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
               />
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 pr-3">Mes</th>
+                    <th className="py-2 px-3 text-right">Gasto Papel</th>
+                    <th className="py-2 px-3 text-right">Gasto Banco</th>
+                    <th className="py-2 px-3 text-right">Dif. Gasto</th>
+                    <th className="py-2 px-3 text-right">Ahorro Papel</th>
+                    <th className="py-2 px-3 text-right">Ahorro Banco</th>
+                    <th className="py-2 px-3 text-right">Dif. Ahorro</th>
+                    <th className="py-2 pl-3">Notas</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {comparisonRows.map((row) => (
+                    <tr key={row.ym}>
+                      <td className="py-2 pr-3 font-medium">{row.ym}</td>
+                      <td className="py-2 px-3 text-right">{eur(row.paperExp)}</td>
+                      <td className="py-2 px-3 text-right">{eur(row.bankExp)}</td>
+                      <td className="py-2 px-3 text-right">{eur(row.diffExp)}</td>
+                      <td className="py-2 px-3 text-right">{eur(row.paperSav)}</td>
+                      <td className="py-2 px-3 text-right">{eur(row.bankSav)}</td>
+                      <td className="py-2 px-3 text-right">{eur(row.diffSav)}</td>
+                      <td className="py-2 pl-3 text-slate-500">{row.notes}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </section>
         )}
 
-        {/* TAB 3: SUBAPARTADOS DE GASTOS */}
-        {activeTab === 'categorias' && (
-          <section className="p-5 rounded-2xl bg-white border border-slate-200 space-y-4">
+        {/* TAB 3: SUBCATEGORIES */}
+        {activeTab === 'subcategories' && (
+          <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4">
             <h2 className="font-bold text-base">Subapartados de Gastos</h2>
 
-            <form onSubmit={handleAddCategory} className="flex gap-2">
+            <form onSubmit={handleAddSubcategory} className="flex gap-2 max-w-md">
               <input
                 type="text"
-                value={newCategoryName}
-                onChange={(e) => setNewCategoryName(e.target.value)}
+                value={newSubName}
+                onChange={(e) => setNewSubName(e.target.value)}
                 placeholder="Nuevo subapartado..."
                 className="flex-1 px-3 py-2 rounded-xl border border-slate-300 text-sm"
               />
               <button
                 type="submit"
-                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium flex items-center gap-1.5"
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium"
               >
-                <Plus className="w-4 h-4" /> Añadir
+                Añadir
               </button>
             </form>
 
-            <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl">
-              {state.categories.map((cat) => (
-                <div key={cat} className="p-3 flex items-center justify-between gap-2 text-sm">
-                  {editingCat === cat ? (
-                    <div className="flex-1 flex gap-2">
+            <div className="divide-y divide-slate-100 text-sm">
+              {data.subcategories.map((sub, idx) => (
+                <div key={sub} className="py-2.5 flex items-center justify-between gap-3">
+                  {editingSubIdx === idx ? (
+                    <div className="flex items-center gap-2 flex-1">
                       <input
                         type="text"
-                        value={editingCatValue}
-                        onChange={(e) => setEditingCatValue(e.target.value)}
-                        className="flex-1 px-2.5 py-1 rounded-lg border border-slate-300"
+                        value={editingSubValue}
+                        onChange={(e) => setEditingSubValue(e.target.value)}
+                        className="px-2.5 py-1 rounded-lg border border-slate-300 text-sm flex-1"
                       />
                       <button
                         type="button"
-                        onClick={() => handleRenameCategory(cat)}
-                        className="p-1.5 rounded-lg bg-emerald-600 text-white"
+                        onClick={() => handleSaveSubcategory(idx)}
+                        className="px-3 py-1 rounded-lg bg-emerald-600 text-white text-xs"
                       >
-                        <Check className="w-4 h-4" />
+                        Guardar
                       </button>
                       <button
                         type="button"
-                        onClick={() => setEditingCat(null)}
-                        className="p-1.5 rounded-lg border border-slate-300"
+                        onClick={() => setEditingSubIdx(null)}
+                        className="px-2.5 py-1 rounded-lg border text-xs"
                       >
-                        <X className="w-4 h-4" />
+                        Cancelar
                       </button>
                     </div>
                   ) : (
                     <>
-                      <span className="font-medium">{cat}</span>
-                      <div className="flex items-center gap-1">
+                      <span className="font-medium">{sub}</span>
+                      <div className="flex items-center gap-2">
                         <button
                           type="button"
                           onClick={() => {
-                            setEditingCat(cat);
-                            setEditingCatValue(cat);
+                            setEditingSubIdx(idx);
+                            setEditingSubValue(sub);
                           }}
-                          className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600"
+                          className="p-1 text-slate-400 hover:text-slate-700"
                         >
                           <Pencil className="w-4 h-4" />
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleDeleteCategory(cat)}
-                          className="p-1.5 rounded-lg hover:bg-red-50 text-red-600"
+                          onClick={() => handleDeleteSubcategory(idx)}
+                          className="p-1 text-rose-400 hover:text-rose-600"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -1592,16 +1571,16 @@ export default function App() {
           </section>
         )}
 
-        {/* TAB 4: EXPORTACIÓN POR RANGO DE FECHAS */}
-        {activeTab === 'exportar' && (
-          <section className="space-y-4">
-            <div className="no-print p-5 rounded-2xl bg-white border border-slate-200 flex flex-wrap items-end gap-3">
+        {/* TAB 4: EXPORT & REPORT */}
+        {activeTab === 'export' && (
+          <section className="space-y-5">
+            <div className="rounded-2xl bg-white border border-slate-200 p-5 flex flex-wrap items-end gap-3 print:hidden">
               <div>
                 <label className="block text-xs text-slate-500 mb-1">Fecha inicio</label>
                 <input
                   type="date"
-                  value={exportStart}
-                  onChange={(e) => setExportStart(e.target.value)}
+                  value={rangeStart}
+                  onChange={(e) => setRangeStart(e.target.value)}
                   className="px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
               </div>
@@ -1609,14 +1588,39 @@ export default function App() {
                 <label className="block text-xs text-slate-500 mb-1">Fecha fin</label>
                 <input
                   type="date"
-                  value={exportEnd}
-                  onChange={(e) => setExportEnd(e.target.value)}
+                  value={rangeEnd}
+                  onChange={(e) => setRangeEnd(e.target.value)}
                   className="px-3 py-2 rounded-xl border border-slate-300 text-sm"
                 />
               </div>
+
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Ordenar antes de exportar</label>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={reportSortBy}
+                    onChange={(e) => setReportSortBy(e.target.value)}
+                    className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+                  >
+                    <option value="date">Fecha</option>
+                    <option value="section">Apartado</option>
+                    <option value="subcategory">Subapartado</option>
+                    <option value="concept">Concepto</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setReportSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                    className="px-3 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-medium flex items-center gap-1"
+                  >
+                    <ArrowUpDown className="w-3.5 h-3.5" />
+                    {reportSortDir === 'asc' ? 'Asc ↑' : 'Desc ↓'}
+                  </button>
+                </div>
+              </div>
+
               <button
                 type="button"
-                onClick={handleExportCSV}
+                onClick={handleExportCsv}
                 className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium flex items-center gap-1.5"
               >
                 <FileSpreadsheet className="w-4 h-4" /> Exportar CSV / Excel
@@ -1630,266 +1634,200 @@ export default function App() {
               </button>
             </div>
 
-            {/* Vista imprimible PDF */}
-            <div className="p-6 rounded-2xl bg-white border border-slate-200 space-y-5">
+            <div className="rounded-2xl bg-white border border-slate-200 p-6 space-y-6">
               <div>
-                <h2 className="text-lg font-bold">
-                  Informe Contable del Hogar ({exportStart} a {exportEnd})
+                <h2 className="font-bold text-lg">
+                  Informe Contable del Hogar ({rangeStart} a {rangeEnd})
                 </h2>
-                <p className="text-xs text-slate-500">
-                  Ingresos: {eur(rangeReport.totalInc)} · Gastos: {eur(rangeReport.totalExp)} ·
-                  Saldo: {eur(rangeReport.saldo)}
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Ingresos: {eur(reportTotals.bySection.Ingreso)} · Gastos:{' '}
+                  {eur(reportTotals.bySection.Gasto)} · Saldo: {eur(reportTotals.net)}
                 </p>
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-300 text-left">
-                      <th className="py-2 pr-2">Fecha</th>
-                      <th className="py-2 pr-2">Apartado</th>
-                      <th className="py-2 pr-2">Subapartado</th>
-                      <th className="py-2 pr-2">Concepto</th>
-                      <th className="py-2 pr-2 text-right">Cant.</th>
-                      <th className="py-2 text-right">Total</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rangeReport.rows.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="py-4 text-center text-slate-400">
-                          No hay movimientos en este rango de fechas.
-                        </td>
-                      </tr>
-                    ) : (
-                      rangeReport.rows.map((r) => (
-                        <tr key={`${r.section}-${r.id}`} className="border-b border-slate-100">
-                          <td className="py-1.5 pr-2">{r.date}</td>
-                          <td className="py-1.5 pr-2">{r.section}</td>
-                          <td className="py-1.5 pr-2">{r.category}</td>
-                          <td className="py-1.5 pr-2">{r.concept}</td>
-                          <td className="py-1.5 pr-2 text-right">{r.quantity}</td>
-                          <td className="py-1.5 text-right font-medium">{eur(r.total)}</td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+              {/* Totals by section */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/40">
+                  <p className="text-xs text-slate-500">Total Ingresos</p>
+                  <p className="text-lg font-bold text-emerald-700">
+                    {eur(reportTotals.bySection.Ingreso)}
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl border border-rose-200 bg-rose-50/40">
+                  <p className="text-xs text-slate-500">Total Gastos</p>
+                  <p className="text-lg font-bold text-rose-700">
+                    {eur(reportTotals.bySection.Gasto)}
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40">
+                  <p className="text-xs text-slate-500">Total Saldo / Ajustes</p>
+                  <p className="text-lg font-bold text-indigo-700">
+                    {eur(reportTotals.bySection.Saldo)}
+                  </p>
+                </div>
               </div>
 
-              <div className="space-y-2">
-                <h3 className="font-bold text-sm">Comparativa Papel vs. Banco</h3>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-xs border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-300 text-left">
-                        <th className="py-2 pr-2">Mes</th>
-                        <th className="py-2 pr-2 text-right">Gasto Papel</th>
-                        <th className="py-2 pr-2 text-right">Gasto Banco</th>
-                        <th className="py-2 pr-2 text-right">Dif. Gasto</th>
-                        <th className="py-2 pr-2 text-right">Ahorro Papel</th>
-                        <th className="py-2 pr-2 text-right">Ahorro Banco</th>
-                        <th className="py-2 pr-2 text-right">Dif. Ahorro</th>
-                        <th className="py-2">Notas</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {rangeReport.comparisons.length === 0 ? (
-                        <tr>
-                          <td colSpan={8} className="py-3 text-center text-slate-400">
-                            Sin comparativas para este rango.
-                          </td>
-                        </tr>
-                      ) : (
-                        rangeReport.comparisons.map((c) => (
-                          <tr key={c.month} className="border-b border-slate-100">
-                            <td className="py-1.5 pr-2 font-medium">{c.month}</td>
-                            <td className="py-1.5 pr-2 text-right">{eur(c.paperExpense)}</td>
-                            <td className="py-1.5 pr-2 text-right">{eur(c.bankExpense)}</td>
-                            <td className="py-1.5 pr-2 text-right">{eur(c.diffExpense)}</td>
-                            <td className="py-1.5 pr-2 text-right">{eur(c.paperSavings)}</td>
-                            <td className="py-1.5 pr-2 text-right">{eur(c.bankSavings)}</td>
-                            <td className="py-1.5 pr-2 text-right">{eur(c.diffSavings)}</td>
-                            <td className="py-1.5">{c.notes}</td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
+              {/* Totals by subcategory + color chart */}
+              {reportTotals.bySubcategory.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                  <h3 className="text-sm font-semibold text-slate-800">
+                    Totales por subapartado y gráfica de gastos
+                  </h3>
+                  <div className="space-y-2.5">
+                    {reportTotals.bySubcategory.map((item, idx) => {
+                      const color = CHART_COLORS[idx % CHART_COLORS.length];
+                      const widthPct = (item.total / maxSubTotal) * 100;
+                      const sharePct =
+                        reportTotals.bySection.Gasto > 0
+                          ? ((item.total / reportTotals.bySection.Gasto) * 100).toFixed(1)
+                          : '0.0';
+                      return (
+                        <div key={item.name} className="space-y-1">
+                          <div className="flex justify-between text-xs">
+                            <span className="font-medium text-slate-700 flex items-center gap-2">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full inline-block"
+                                style={{ backgroundColor: color }}
+                              />
+                              {item.name}
+                            </span>
+                            <span className="font-bold text-slate-900">
+                              {eur(item.total)} ({sharePct}%)
+                            </span>
+                          </div>
+                          <svg
+                            viewBox="0 0 100 6"
+                            preserveAspectRatio="none"
+                            className="w-full h-3 rounded-full bg-slate-200 overflow-hidden"
+                          >
+                            <rect x="0" y="0" width={widthPct} height="6" rx="3" fill={color} />
+                          </svg>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
+              )}
+
+              {/* Sorted rows table */}
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-3">Fecha</th>
+                      <th className="py-2 px-3">Apartado</th>
+                      <th className="py-2 px-3">Subapartado</th>
+                      <th className="py-2 px-3">Concepto</th>
+                      <th className="py-2 px-3 text-right">Cant.</th>
+                      <th className="py-2 pl-3 text-right">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {sortedReportRows.map((r) => (
+                      <tr key={r.id}>
+                        <td className="py-2 pr-3 whitespace-nowrap">{r.date}</td>
+                        <td className="py-2 px-3">{r.section}</td>
+                        <td className="py-2 px-3">{r.subcategory}</td>
+                        <td className="py-2 px-3">{r.concept}</td>
+                        <td className="py-2 px-3 text-right">{r.qty}</td>
+                        <td className="py-2 pl-3 text-right font-semibold">{eur(r.total)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           </section>
         )}
       </main>
-    </div>
-  );
-}
 
-function ItemsTable({
-  section,
-  items,
-  showCategory = false,
-  categories = [],
-  editingItem,
-  setEditingItem,
-  startEditItem,
-  saveEditItem,
-  handleDeleteItem,
-}) {
-  if (!items.length) {
-    return <p className="text-xs text-slate-400 py-2">No hay apuntes registrados este mes.</p>;
-  }
-
-  return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-sm border-collapse">
-        <thead>
-          <tr className="border-b border-slate-200 text-xs text-slate-500 text-left">
-            <th className="py-2 pr-2">Concepto</th>
-            {showCategory && <th className="py-2 pr-2">Subapartado</th>}
-            <th className="py-2 pr-2">Día</th>
-            <th className="py-2 pr-2 text-right">Cantidad</th>
-            <th className="py-2 pr-2 text-right">Total (€)</th>
-            <th className="py-2 text-right w-20">Acciones</th>
-          </tr>
-        </thead>
-        <tbody>
-          {items.map((item) => {
-            const isEditing = editingItem?.section === section && editingItem?.id === item.id;
-            return (
-              <tr key={item.id} className="border-b border-slate-100">
-                {isEditing ? (
-                  <>
-                    <td className="py-1.5 pr-2">
-                      <input
-                        type="text"
-                        value={editingItem.data.concept}
-                        onChange={(e) =>
-                          setEditingItem((p) => ({
-                            ...p,
-                            data: { ...p.data, concept: e.target.value },
-                          }))
-                        }
-                        className="w-full px-2 py-1 rounded border border-slate-300 text-xs"
-                      />
-                    </td>
-                    {showCategory && (
-                      <td className="py-1.5 pr-2">
-                        <select
-                          value={editingItem.data.category || ''}
-                          onChange={(e) =>
-                            setEditingItem((p) => ({
-                              ...p,
-                              data: { ...p.data, category: e.target.value },
-                            }))
-                          }
-                          className="w-full px-2 py-1 rounded border border-slate-300 text-xs bg-white"
-                        >
-                          {categories.map((c) => (
-                            <option key={c} value={c}>
-                              {c}
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                    )}
-                    <td className="py-1.5 pr-2">
-                      <input
-                        type="number"
-                        min="1"
-                        max="31"
-                        value={editingItem.data.day}
-                        onChange={(e) =>
-                          setEditingItem((p) => ({
-                            ...p,
-                            data: { ...p.data, day: e.target.value },
-                          }))
-                        }
-                        className="w-16 px-2 py-1 rounded border border-slate-300 text-xs"
-                      />
-                    </td>
-                    <td className="py-1.5 pr-2">
-                      <input
-                        type="number"
-                        step="0.01"
-                        value={editingItem.data.quantity}
-                        onChange={(e) =>
-                          setEditingItem((p) => ({
-                            ...p,
-                            data: { ...p.data, quantity: e.target.value },
-                          }))
-                        }
-                        className="w-20 px-2 py-1 rounded border border-slate-300 text-xs text-right"
-                      />
-                    </td>
-                    <td className="py-1.5 pr-2">
-                      <input
-                        type="number"
-                        step="0.01"
-                        value={editingItem.data.total}
-                        onChange={(e) =>
-                          setEditingItem((p) => ({
-                            ...p,
-                            data: { ...p.data, total: e.target.value },
-                          }))
-                        }
-                        className="w-24 px-2 py-1 rounded border border-slate-300 text-xs text-right"
-                      />
-                    </td>
-                    <td className="py-1.5 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={saveEditItem}
-                        className="p-1 text-emerald-600 hover:bg-emerald-50 rounded"
-                      >
-                        <Check className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditingItem(null)}
-                        className="p-1 text-slate-500 hover:bg-slate-100 rounded"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </td>
-                  </>
-                ) : (
-                  <>
-                    <td className="py-2 pr-2 font-medium">{item.concept}</td>
-                    {showCategory && (
-                      <td className="py-2 pr-2">
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                          {item.category}
-                        </span>
-                      </td>
-                    )}
-                    <td className="py-2 pr-2 text-slate-500">{item.day}</td>
-                    <td className="py-2 pr-2 text-right text-slate-600">{item.quantity}</td>
-                    <td className="py-2 pr-2 text-right font-semibold">{eur(item.total)}</td>
-                    <td className="py-2 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => startEditItem(section, item)}
-                        className="p-1 text-slate-500 hover:bg-slate-100 rounded"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteItem(section, item.id)}
-                        className="p-1 text-red-500 hover:bg-red-50 rounded"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </td>
-                  </>
-                )}
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+      {/* Edit Row Modal */}
+      {editingRow && (
+        <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={saveEditItem}
+            className="w-full max-w-md rounded-2xl bg-white border border-slate-200 p-5 space-y-3"
+          >
+            <h3 className="font-bold text-base">Editar movimiento</h3>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Concepto</label>
+              <input
+                type="text"
+                required
+                value={editingRow.concept}
+                onChange={(e) => setEditingRow((r) => ({ ...r, concept: e.target.value }))}
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+              />
+            </div>
+            {editingRow.section === 'expense' && (
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Subapartado</label>
+                <select
+                  value={editingRow.subcategory}
+                  onChange={(e) => setEditingRow((r) => ({ ...r, subcategory: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+                >
+                  {data.subcategories.map((sub) => (
+                    <option key={sub} value={sub}>
+                      {sub}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Día</label>
+                <input
+                  type="number"
+                  min="1"
+                  max="31"
+                  value={editingRow.day}
+                  onChange={(e) => setEditingRow((r) => ({ ...r, day: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Cantidad</label>
+                <input
+                  type="number"
+                  min="1"
+                  step="any"
+                  value={editingRow.qty}
+                  onChange={(e) => setEditingRow((r) => ({ ...r, qty: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Total (€)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  required
+                  value={editingRow.total}
+                  onChange={(e) => setEditingRow((r) => ({ ...r, total: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingRow(null)}
+                className="px-4 py-2 rounded-xl border text-sm"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-medium"
+              >
+                Guardar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
