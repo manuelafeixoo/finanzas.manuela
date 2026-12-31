@@ -134,6 +134,27 @@ const normalizeData = (raw) => {
   return { subcategories, months };
 };
 
+const hasAnyAccountingData = (payload) => {
+  const months = payload?.months;
+  if (!months || typeof months !== 'object') return false;
+  return Object.values(months).some((m) => {
+    if (!m) return false;
+    const hasRows =
+      (Array.isArray(m.income) && m.income.length > 0) ||
+      (Array.isArray(m.expense) && m.expense.length > 0) ||
+      (Array.isArray(m.balanceItems) && m.balanceItems.length > 0);
+    const hasManual =
+      m.manualTotals?.income != null ||
+      m.manualTotals?.expense != null ||
+      m.manualTotals?.balance != null;
+    const c = m.comparison || {};
+    const hasComp = Boolean(
+      c.paperExpense || c.paperSavings || c.bankExpense || c.bankSavings || c.notes
+    );
+    return hasRows || hasManual || hasComp;
+  });
+};
+
 const csvEscape = (val) => {
   const s = String(val ?? '');
   if (/[;"\n\r]/.test(s)) {
@@ -185,6 +206,8 @@ export default function App() {
   const fileInputRef = useRef(null);
   const saveTimerRef = useRef(null);
   const skipNextRemoteSaveRef = useRef(false);
+  const hasLoadedRemoteRef = useRef(false);
+  const lastRemoteUpdatedAtRef = useRef(null);
 
   // Auth listener
   useEffect(() => {
@@ -203,6 +226,8 @@ export default function App() {
     const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession || null);
       if (!nextSession) {
+        hasLoadedRemoteRef.current = false;
+        lastRemoteUpdatedAtRef.current = null;
         setData(INITIAL_DATA);
         setSyncStatus('idle');
       }
@@ -230,6 +255,9 @@ export default function App() {
 
       if (error) throw error;
 
+      hasLoadedRemoteRef.current = true;
+      lastRemoteUpdatedAtRef.current = row?.updated_at || null;
+
       skipNextRemoteSaveRef.current = true;
       if (row?.data) {
         const normalized = normalizeData(row.data);
@@ -243,30 +271,48 @@ export default function App() {
       }
       setSyncStatus('synced');
     } catch (err) {
+      // No habilitamos escritura remota si falló la lectura inicial
+      hasLoadedRemoteRef.current = false;
       setSyncStatus('error');
       setSyncMessage(err?.message || 'Error al cargar desde Supabase');
     }
   };
 
-  const pushToSupabase = async (payloadData) => {
+  const pushToSupabase = async (payloadData, { allowEmptyOverwrite = false } = {}) => {
     if (!supabase || !session?.user) return;
+
+    if (!hasLoadedRemoteRef.current) {
+      setSyncStatus('error');
+      setSyncMessage('Espera a que termine la carga inicial desde Supabase antes de guardar.');
+      return;
+    }
+
+    if (!allowEmptyOverwrite && !hasAnyAccountingData(payloadData)) {
+      const ok = window.confirm(
+        'Los datos actuales están vacíos. ¿Seguro que quieres sobrescribir la nube con un estado vacío?'
+      );
+      if (!ok) return;
+    }
+
     setSyncStatus('syncing');
     setSyncMessage('');
 
     try {
+      const nextUpdatedAt = new Date().toISOString();
       const { error } = await supabase
         .from('household_accounting')
         .upsert(
           {
             household_id: HOUSEHOLD_ID,
             data: payloadData,
-            updated_at: new Date().toISOString(),
+            updated_at: nextUpdatedAt,
             updated_by: session.user.id,
           },
           { onConflict: 'household_id' }
         );
 
       if (error) throw error;
+      lastRemoteUpdatedAtRef.current = nextUpdatedAt;
       setSyncStatus('synced');
     } catch (err) {
       setSyncStatus('error');
@@ -277,6 +323,9 @@ export default function App() {
   // Load cached data & fetch remote + realtime subscription
   useEffect(() => {
     if (!session?.user || !cacheKey) return;
+
+    hasLoadedRemoteRef.current = false;
+    lastRemoteUpdatedAtRef.current = null;
 
     try {
       const cached = localStorage.getItem(cacheKey);
@@ -303,6 +352,14 @@ export default function App() {
           const nextRaw = payload.new?.data;
           if (!nextRaw) return;
           const normalized = normalizeData(nextRaw);
+
+          // Evita que un evento vacío de Realtime borre un dispositivo con datos
+          if (!hasAnyAccountingData(normalized)) {
+            return;
+          }
+
+          hasLoadedRemoteRef.current = true;
+          lastRemoteUpdatedAtRef.current = payload.new?.updated_at || null;
           skipNextRemoteSaveRef.current = true;
           setData(normalized);
           try {
@@ -328,6 +385,10 @@ export default function App() {
 
     if (skipNextRemoteSaveRef.current) {
       skipNextRemoteSaveRef.current = false;
+      return;
+    }
+
+    if (!hasLoadedRemoteRef.current) {
       return;
     }
 
@@ -416,6 +477,8 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    hasLoadedRemoteRef.current = false;
+    lastRemoteUpdatedAtRef.current = null;
     if (cacheKey) {
       try {
         localStorage.removeItem(cacheKey);
@@ -932,7 +995,7 @@ export default function App() {
               type="button"
               onClick={() => loadFromSupabase(session)}
               className="p-2 rounded-xl border border-slate-200 hover:bg-slate-100"
-              title="Forzar sincronización"
+              title="Forzar sincronización (leer de la nube)"
             >
               <RefreshCw className={`w-4 h-4 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
             </button>
