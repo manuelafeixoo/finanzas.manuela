@@ -163,6 +163,17 @@ const csvEscape = (val) => {
   return s;
 };
 
+const downloadCsv = (filename, lines) => {
+  const bom = '\uFEFF';
+  const blob = new Blob([bom + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+};
+
 export default function App() {
   const [session, setSession] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -190,14 +201,16 @@ export default function App() {
   const [balanceForm, setBalanceForm] = useState({ concept: '', day: '1', qty: '1', total: '' });
 
   const [expenseFilterSub, setExpenseFilterSub] = useState('ALL');
-  const [editingRow, setEditingRow] = useState(null); // { section, id, concept, subcategory, day, qty, total }
+  const [editingRow, setEditingRow] = useState(null);
 
   // Subcategories management
   const [newSubName, setNewSubName] = useState('');
   const [editingSubIdx, setEditingSubIdx] = useState(null);
   const [editingSubValue, setEditingSubValue] = useState('');
 
-  // Export range & sorting
+  // Export modes, range & sorting
+  const [exportMode, setExportMode] = useState('monthly'); // monthly | comparison | range
+  const [exportMonth, setExportMonth] = useState(currentYm);
   const [rangeStart, setRangeStart] = useState(() => `${currentYm().slice(0, 4)}-01-01`);
   const [rangeEnd, setRangeEnd] = useState(() => `${currentYm()}-31`);
   const [reportSortBy, setReportSortBy] = useState('date'); // date | section | subcategory | concept
@@ -271,7 +284,6 @@ export default function App() {
       }
       setSyncStatus('synced');
     } catch (err) {
-      // No habilitamos escritura remota si falló la lectura inicial
       hasLoadedRemoteRef.current = false;
       setSyncStatus('error');
       setSyncMessage(err?.message || 'Error al cargar desde Supabase');
@@ -353,7 +365,6 @@ export default function App() {
           if (!nextRaw) return;
           const normalized = normalizeData(nextRaw);
 
-          // Evita que un evento vacío de Realtime borre un dispositivo con datos
           if (!hasAnyAccountingData(normalized)) {
             return;
           }
@@ -679,16 +690,82 @@ export default function App() {
 
       return {
         ym,
-        paperExp,
-        bankExp,
+        bankExp: paperExp,
+        appExp: bankExp,
         diffExp: paperExp - bankExp,
-        paperSav,
-        bankSav,
+        bankSav: paperSav,
+        appSav: bankSav,
         diffSav: paperSav - bankSav,
         notes: comp.notes || '',
       };
     });
   }, [data.months, selectedMonth]);
+
+  // Available months for monthly export selector
+  const availableMonths = useMemo(() => {
+    const keys = Array.from(new Set([...Object.keys(data.months || {}), selectedMonth])).sort().reverse();
+    return keys;
+  }, [data.months, selectedMonth]);
+
+  // Monthly export dataset
+  const monthlyReport = useMemo(() => {
+    const def = DEFAULT_MONTH_DATA();
+    const raw = data.months?.[exportMonth];
+    const m = raw
+      ? {
+          ...def,
+          ...raw,
+          manualTotals: { ...def.manualTotals, ...(raw.manualTotals || {}) },
+          comparison: { ...def.comparison, ...(raw.comparison || {}) },
+        }
+      : def;
+
+    const incCalc = (m.income || []).reduce((s, r) => s + (Number(r.total) || 0), 0);
+    const expCalc = (m.expense || []).reduce((s, r) => s + (Number(r.total) || 0), 0);
+    const balCalc = incCalc - expCalc;
+
+    const incTotal =
+      m.manualTotals.income !== null && m.manualTotals.income !== ''
+        ? Number(m.manualTotals.income)
+        : incCalc;
+    const expTotal =
+      m.manualTotals.expense !== null && m.manualTotals.expense !== ''
+        ? Number(m.manualTotals.expense)
+        : expCalc;
+    const balTotal =
+      m.manualTotals.balance !== null && m.manualTotals.balance !== ''
+        ? Number(m.manualTotals.balance)
+        : balCalc;
+
+    const subMap = {};
+    for (const r of m.expense || []) {
+      const sub = r.subcategory || 'Sin subapartado';
+      subMap[sub] = (subMap[sub] || 0) + (Number(r.total) || 0);
+    }
+    const bySubcategory = Object.entries(subMap)
+      .map(([name, total]) => ({ name, total }))
+      .sort((a, b) => b.total - a.total);
+
+    const compRow = comparisonRows.find((c) => c.ym === exportMonth) || {
+      ym: exportMonth,
+      bankExp: 0,
+      appExp: expCalc,
+      diffExp: 0,
+      bankSav: 0,
+      appSav: balCalc,
+      diffSav: 0,
+      notes: '',
+    };
+
+    return {
+      month: m,
+      incTotal,
+      expTotal,
+      balTotal,
+      bySubcategory,
+      compRow,
+    };
+  }, [data.months, exportMonth, comparisonRows]);
 
   // Report rows for selected date range
   const rawReportRows = useMemo(() => {
@@ -764,7 +841,7 @@ export default function App() {
     return list;
   }, [rawReportRows, reportSortBy, reportSortDir]);
 
-  // Totals by section & subcategory for report
+  // Totals by section & subcategory for range report
   const reportTotals = useMemo(() => {
     const bySection = { Ingreso: 0, Gasto: 0, Saldo: 0 };
     const subMap = {};
@@ -788,7 +865,97 @@ export default function App() {
     };
   }, [sortedReportRows]);
 
-  const handleExportCsv = () => {
+  // Export CSV handlers per mode
+  const handleExportMonthlyCsv = () => {
+    const lines = [];
+    lines.push(['CONTABILIDAD MENSUAL', exportMonth].map(csvEscape).join(';'));
+    lines.push(['Total Ingresos', 'Total Gastos', 'Saldo del mes'].map(csvEscape).join(';'));
+    lines.push(
+      [
+        monthlyReport.incTotal.toFixed(2).replace('.', ','),
+        monthlyReport.expTotal.toFixed(2).replace('.', ','),
+        monthlyReport.balTotal.toFixed(2).replace('.', ','),
+      ]
+        .map(csvEscape)
+        .join(';')
+    );
+    lines.push('');
+    lines.push(['Apartado', 'Subapartado', 'Concepto', 'Día', 'Cant.', 'Total'].map(csvEscape).join(';'));
+
+    for (const r of monthlyReport.month.income || []) {
+      lines.push(
+        ['Ingreso', '-', r.concept, r.day, r.qty, Number(r.total).toFixed(2).replace('.', ',')]
+          .map(csvEscape)
+          .join(';')
+      );
+    }
+    for (const r of monthlyReport.month.expense || []) {
+      lines.push(
+        ['Gasto', r.subcategory || '-', r.concept, r.day, r.qty, Number(r.total).toFixed(2).replace('.', ',')]
+          .map(csvEscape)
+          .join(';')
+      );
+    }
+    for (const r of monthlyReport.month.balanceItems || []) {
+      lines.push(
+        ['Saldo', '-', r.concept, r.day, r.qty, Number(r.total).toFixed(2).replace('.', ',')]
+          .map(csvEscape)
+          .join(';')
+      );
+    }
+
+    lines.push('');
+    lines.push(['COMPARATIVA BANCO VS APP', exportMonth].map(csvEscape).join(';'));
+    lines.push(
+      ['Gasto Banco', 'Gasto App', 'Dif. Gasto', 'Ahorro Banco', 'Ahorro App', 'Dif. Ahorro', 'Notas']
+        .map(csvEscape)
+        .join(';')
+    );
+    const c = monthlyReport.compRow;
+    lines.push(
+      [
+        c.bankExp.toFixed(2).replace('.', ','),
+        c.appExp.toFixed(2).replace('.', ','),
+        c.diffExp.toFixed(2).replace('.', ','),
+        c.bankSav.toFixed(2).replace('.', ','),
+        c.appSav.toFixed(2).replace('.', ','),
+        c.diffSav.toFixed(2).replace('.', ','),
+        c.notes,
+      ]
+        .map(csvEscape)
+        .join(';')
+    );
+
+    downloadCsv(`contabilidad-mensual-${exportMonth}.csv`, lines);
+  };
+
+  const handleExportComparisonCsv = () => {
+    const lines = [];
+    lines.push(
+      ['Mes', 'Gasto Banco', 'Gasto App', 'Dif. Gasto', 'Ahorro Banco', 'Ahorro App', 'Dif. Ahorro', 'Notas']
+        .map(csvEscape)
+        .join(';')
+    );
+    for (const row of comparisonRows) {
+      lines.push(
+        [
+          row.ym,
+          row.bankExp.toFixed(2).replace('.', ','),
+          row.appExp.toFixed(2).replace('.', ','),
+          row.diffExp.toFixed(2).replace('.', ','),
+          row.bankSav.toFixed(2).replace('.', ','),
+          row.appSav.toFixed(2).replace('.', ','),
+          row.diffSav.toFixed(2).replace('.', ','),
+          row.notes,
+        ]
+          .map(csvEscape)
+          .join(';')
+      );
+    }
+    downloadCsv(`comparativa-banco-vs-app.csv`, lines);
+  };
+
+  const handleExportRangeCsv = () => {
     const lines = [];
     lines.push(['Fecha', 'Apartado', 'Subapartado', 'Concepto', 'Cant.', 'Total'].map(csvEscape).join(';'));
 
@@ -819,14 +986,7 @@ export default function App() {
       lines.push([item.name, Number(item.total).toFixed(2).replace('.', ',')].map(csvEscape).join(';'));
     }
 
-    const bom = '\uFEFF';
-    const blob = new Blob([bom + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `informe-contable-${rangeStart}-a-${rangeEnd}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadCsv(`informe-contable-${rangeStart}-a-${rangeEnd}.csv`, lines);
   };
 
   if (authLoading) {
@@ -910,6 +1070,17 @@ export default function App() {
   const maxSubTotal = Math.max(
     1,
     ...(reportTotals.bySubcategory.map((x) => x.total) || [1])
+  );
+
+  const maxIncExpRange = Math.max(
+    1,
+    Number(reportTotals.bySection.Ingreso || 0),
+    Number(reportTotals.bySection.Gasto || 0)
+  );
+
+  const maxCompVal = Math.max(
+    1,
+    ...comparisonRows.flatMap((r) => [r.bankExp, r.appExp, r.bankSav, r.appSav])
   );
 
   return (
@@ -1013,7 +1184,7 @@ export default function App() {
         <div className="max-w-6xl mx-auto px-4 pb-3 flex flex-wrap gap-2">
           {[
             { id: 'monthly', label: 'Contabilidad mensual', icon: Receipt },
-            { id: 'comparison', label: 'Comparativa Papel vs. Banco', icon: Scale },
+            { id: 'comparison', label: 'Comparativa Banco vs App', icon: Scale },
             { id: 'subcategories', label: 'Subapartados de Gastos', icon: Tags },
             { id: 'export', label: 'Exportar (CSV / PDF)', icon: FileSpreadsheet },
           ].map((t) => {
@@ -1023,7 +1194,10 @@ export default function App() {
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setActiveTab(t.id)}
+                onClick={() => {
+                  setActiveTab(t.id);
+                  if (t.id === 'export') setExportMonth(selectedMonth);
+                }}
                 className={`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
                   active
                     ? 'bg-emerald-600 text-white shadow-sm'
@@ -1417,13 +1591,13 @@ export default function App() {
         {activeTab === 'comparison' && (
           <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-5">
             <h2 className="font-bold text-base">
-              Comparativa Papel vs. Banco ({selectedMonth})
+              Comparativa Banco vs App ({selectedMonth})
             </h2>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
               <div className="space-y-3">
                 <div>
-                  <label className="block text-xs text-slate-500 mb-1">Gasto Papel (€)</label>
+                  <label className="block text-xs text-slate-500 mb-1">Gasto Banco (€)</label>
                   <input
                     type="number"
                     step="0.01"
@@ -1438,7 +1612,7 @@ export default function App() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-500 mb-1">Ahorro Papel (€)</label>
+                  <label className="block text-xs text-slate-500 mb-1">Ahorro Banco (€)</label>
                   <input
                     type="number"
                     step="0.01"
@@ -1457,7 +1631,7 @@ export default function App() {
               <div className="space-y-3">
                 <div>
                   <label className="block text-xs text-slate-500 mb-1">
-                    Gasto Banco (€) {monthObj.comparison.bankExpenseManual ? '(Manual)' : '(Auto)'}
+                    Gasto App (€) {monthObj.comparison.bankExpenseManual ? '(Manual)' : '(Auto)'}
                   </label>
                   <input
                     type="number"
@@ -1482,7 +1656,7 @@ export default function App() {
                 </div>
                 <div>
                   <label className="block text-xs text-slate-500 mb-1">
-                    Ahorro Banco (€) {monthObj.comparison.bankSavingsManual ? '(Manual)' : '(Auto)'}
+                    Ahorro App (€) {monthObj.comparison.bankSavingsManual ? '(Manual)' : '(Auto)'}
                   </label>
                   <input
                     type="number"
@@ -1529,11 +1703,11 @@ export default function App() {
                 <thead>
                   <tr className="border-b border-slate-200 text-slate-500">
                     <th className="py-2 pr-3">Mes</th>
-                    <th className="py-2 px-3 text-right">Gasto Papel</th>
                     <th className="py-2 px-3 text-right">Gasto Banco</th>
+                    <th className="py-2 px-3 text-right">Gasto App</th>
                     <th className="py-2 px-3 text-right">Dif. Gasto</th>
-                    <th className="py-2 px-3 text-right">Ahorro Papel</th>
                     <th className="py-2 px-3 text-right">Ahorro Banco</th>
+                    <th className="py-2 px-3 text-right">Ahorro App</th>
                     <th className="py-2 px-3 text-right">Dif. Ahorro</th>
                     <th className="py-2 pl-3">Notas</th>
                   </tr>
@@ -1542,11 +1716,11 @@ export default function App() {
                   {comparisonRows.map((row) => (
                     <tr key={row.ym}>
                       <td className="py-2 pr-3 font-medium">{row.ym}</td>
-                      <td className="py-2 px-3 text-right">{eur(row.paperExp)}</td>
                       <td className="py-2 px-3 text-right">{eur(row.bankExp)}</td>
+                      <td className="py-2 px-3 text-right">{eur(row.appExp)}</td>
                       <td className="py-2 px-3 text-right">{eur(row.diffExp)}</td>
-                      <td className="py-2 px-3 text-right">{eur(row.paperSav)}</td>
                       <td className="py-2 px-3 text-right">{eur(row.bankSav)}</td>
+                      <td className="py-2 px-3 text-right">{eur(row.appSav)}</td>
                       <td className="py-2 px-3 text-right">{eur(row.diffSav)}</td>
                       <td className="py-2 pl-3 text-slate-500">{row.notes}</td>
                     </tr>
@@ -1637,169 +1811,481 @@ export default function App() {
         {/* TAB 4: EXPORT & REPORT */}
         {activeTab === 'export' && (
           <section className="space-y-5">
-            <div className="rounded-2xl bg-white border border-slate-200 p-5 flex flex-wrap items-end gap-3 print:hidden">
-              <div>
-                <label className="block text-xs text-slate-500 mb-1">Fecha inicio</label>
-                <input
-                  type="date"
-                  value={rangeStart}
-                  onChange={(e) => setRangeStart(e.target.value)}
-                  className="px-3 py-2 rounded-xl border border-slate-300 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-500 mb-1">Fecha fin</label>
-                <input
-                  type="date"
-                  value={rangeEnd}
-                  onChange={(e) => setRangeEnd(e.target.value)}
-                  className="px-3 py-2 rounded-xl border border-slate-300 text-sm"
-                />
+            {/* Selector de tipo de informe */}
+            <div className="rounded-2xl bg-white border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3 print:hidden">
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { id: 'monthly', label: '1. Contabilidad mensual' },
+                  { id: 'comparison', label: '2. Comparativa Banco vs App' },
+                  { id: 'range', label: '3. Informe entre fechas' },
+                ].map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setExportMode(m.id)}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors ${
+                      exportMode === m.id
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
               </div>
 
-              <div>
-                <label className="block text-xs text-slate-500 mb-1">Ordenar antes de exportar</label>
-                <div className="flex items-center gap-2">
-                  <select
-                    value={reportSortBy}
-                    onChange={(e) => setReportSortBy(e.target.value)}
-                    className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
-                  >
-                    <option value="date">Fecha</option>
-                    <option value="section">Apartado</option>
-                    <option value="subcategory">Subapartado</option>
-                    <option value="concept">Concepto</option>
-                  </select>
+              <div className="flex flex-wrap items-center gap-2">
+                {exportMode === 'monthly' && (
+                  <>
+                    <select
+                      value={exportMonth}
+                      onChange={(e) => setExportMonth(e.target.value)}
+                      className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+                    >
+                      {availableMonths.map((ym) => (
+                        <option key={ym} value={ym}>
+                          {ym} · {formatMonthLabel(ym)}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleExportMonthlyCsv}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium flex items-center gap-1.5"
+                    >
+                      <FileSpreadsheet className="w-4 h-4" /> CSV / Excel
+                    </button>
+                  </>
+                )}
+
+                {exportMode === 'comparison' && (
                   <button
                     type="button"
-                    onClick={() => setReportSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
-                    className="px-3 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-medium flex items-center gap-1"
+                    onClick={handleExportComparisonCsv}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium flex items-center gap-1.5"
                   >
-                    <ArrowUpDown className="w-3.5 h-3.5" />
-                    {reportSortDir === 'asc' ? 'Asc ↑' : 'Desc ↓'}
+                    <FileSpreadsheet className="w-4 h-4" /> CSV / Excel
                   </button>
-                </div>
-              </div>
+                )}
 
-              <button
-                type="button"
-                onClick={handleExportCsv}
-                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium flex items-center gap-1.5"
-              >
-                <FileSpreadsheet className="w-4 h-4" /> Exportar CSV / Excel
-              </button>
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium flex items-center gap-1.5"
-              >
-                <Printer className="w-4 h-4" /> Imprimir / Guardar PDF
-              </button>
+                {exportMode === 'range' && (
+                  <>
+                    <input
+                      type="date"
+                      value={rangeStart}
+                      onChange={(e) => setRangeStart(e.target.value)}
+                      className="px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                    />
+                    <input
+                      type="date"
+                      value={rangeEnd}
+                      onChange={(e) => setRangeEnd(e.target.value)}
+                      className="px-3 py-2 rounded-xl border border-slate-300 text-sm"
+                    />
+                    <select
+                      value={reportSortBy}
+                      onChange={(e) => setReportSortBy(e.target.value)}
+                      className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+                    >
+                      <option value="date">Orden: Fecha</option>
+                      <option value="section">Orden: Apartado</option>
+                      <option value="subcategory">Orden: Subapartado</option>
+                      <option value="concept">Orden: Concepto</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => setReportSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                      className="px-3 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-medium flex items-center gap-1"
+                    >
+                      <ArrowUpDown className="w-3.5 h-3.5" />
+                      {reportSortDir === 'asc' ? 'Asc ↑' : 'Desc ↓'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportRangeCsv}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium flex items-center gap-1.5"
+                    >
+                      <FileSpreadsheet className="w-4 h-4" /> CSV / Excel
+                    </button>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium flex items-center gap-1.5"
+                >
+                  <Printer className="w-4 h-4" /> Imprimir / PDF
+                </button>
+              </div>
             </div>
 
-            <div className="rounded-2xl bg-white border border-slate-200 p-6 space-y-6">
-              <div>
-                <h2 className="font-bold text-lg">
-                  Informe Contable del Hogar ({rangeStart} a {rangeEnd})
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Ingresos: {eur(reportTotals.bySection.Ingreso)} · Gastos:{' '}
-                  {eur(reportTotals.bySection.Gasto)} · Saldo: {eur(reportTotals.net)}
-                </p>
-              </div>
+            {/* MODO 1: CONTABILIDAD MENSUAL COMPLETA */}
+            {exportMode === 'monthly' && (
+              <div className="rounded-2xl bg-white border border-slate-200 p-6 space-y-6">
+                <div>
+                  <h2 className="font-bold text-lg">
+                    Contabilidad Mensual — {formatMonthLabel(exportMonth)} ({exportMonth})
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Resumen completo de ingresos, gastos, saldo y comparativa Banco vs App
+                  </p>
+                </div>
 
-              {/* Totals by section */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/40">
-                  <p className="text-xs text-slate-500">Total Ingresos</p>
-                  <p className="text-lg font-bold text-emerald-700">
-                    {eur(reportTotals.bySection.Ingreso)}
-                  </p>
-                </div>
-                <div className="p-3.5 rounded-xl border border-rose-200 bg-rose-50/40">
-                  <p className="text-xs text-slate-500">Total Gastos</p>
-                  <p className="text-lg font-bold text-rose-700">
-                    {eur(reportTotals.bySection.Gasto)}
-                  </p>
-                </div>
-                <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40">
-                  <p className="text-xs text-slate-500">Total Saldo / Ajustes</p>
-                  <p className="text-lg font-bold text-indigo-700">
-                    {eur(reportTotals.bySection.Saldo)}
-                  </p>
-                </div>
-              </div>
-
-              {/* Totals by subcategory + color chart */}
-              {reportTotals.bySubcategory.length > 0 && (
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-                  <h3 className="text-sm font-semibold text-slate-800">
-                    Totales por subapartado y gráfica de gastos
-                  </h3>
-                  <div className="space-y-2.5">
-                    {reportTotals.bySubcategory.map((item, idx) => {
-                      const color = CHART_COLORS[idx % CHART_COLORS.length];
-                      const widthPct = (item.total / maxSubTotal) * 100;
-                      const sharePct =
-                        reportTotals.bySection.Gasto > 0
-                          ? ((item.total / reportTotals.bySection.Gasto) * 100).toFixed(1)
-                          : '0.0';
-                      return (
-                        <div key={item.name} className="space-y-1">
-                          <div className="flex justify-between text-xs">
-                            <span className="font-medium text-slate-700 flex items-center gap-2">
-                              <span
-                                className="w-2.5 h-2.5 rounded-full inline-block"
-                                style={{ backgroundColor: color }}
-                              />
-                              {item.name}
-                            </span>
-                            <span className="font-bold text-slate-900">
-                              {eur(item.total)} ({sharePct}%)
-                            </span>
-                          </div>
-                          <svg
-                            viewBox="0 0 100 6"
-                            preserveAspectRatio="none"
-                            className="w-full h-3 rounded-full bg-slate-200 overflow-hidden"
-                          >
-                            <rect x="0" y="0" width={widthPct} height="6" rx="3" fill={color} />
-                          </svg>
-                        </div>
-                      );
-                    })}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/40">
+                    <p className="text-xs text-slate-500">Total Ingresos</p>
+                    <p className="text-lg font-bold text-emerald-700">
+                      {eur(monthlyReport.incTotal)}
+                    </p>
+                  </div>
+                  <div className="p-3.5 rounded-xl border border-rose-200 bg-rose-50/40">
+                    <p className="text-xs text-slate-500">Total Gastos</p>
+                    <p className="text-lg font-bold text-rose-700">
+                      {eur(monthlyReport.expTotal)}
+                    </p>
+                  </div>
+                  <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40">
+                    <p className="text-xs text-slate-500">Saldo del mes</p>
+                    <p className="text-lg font-bold text-indigo-700">
+                      {eur(monthlyReport.balTotal)}
+                    </p>
                   </div>
                 </div>
-              )}
 
-              {/* Sorted rows table */}
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-200 text-slate-500">
-                      <th className="py-2 pr-3">Fecha</th>
-                      <th className="py-2 px-3">Apartado</th>
-                      <th className="py-2 px-3">Subapartado</th>
-                      <th className="py-2 px-3">Concepto</th>
-                      <th className="py-2 px-3 text-right">Cant.</th>
-                      <th className="py-2 pl-3 text-right">Total</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {sortedReportRows.map((r) => (
-                      <tr key={r.id}>
-                        <td className="py-2 pr-3 whitespace-nowrap">{r.date}</td>
-                        <td className="py-2 px-3">{r.section}</td>
-                        <td className="py-2 px-3">{r.subcategory}</td>
-                        <td className="py-2 px-3">{r.concept}</td>
-                        <td className="py-2 px-3 text-right">{r.qty}</td>
-                        <td className="py-2 pl-3 text-right font-semibold">{eur(r.total)}</td>
-                      </tr>
+                {/* Gráfica Ingresos vs Gastos del mes */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                  <h3 className="text-sm font-semibold text-slate-800">
+                    Ingresos vs. Gastos ({exportMonth})
+                  </h3>
+                  {(() => {
+                    const maxVal = Math.max(1, monthlyReport.incTotal, monthlyReport.expTotal);
+                    return (
+                      <div className="space-y-2.5 text-xs">
+                        <div className="space-y-1">
+                          <div className="flex justify-between">
+                            <span className="font-medium text-emerald-700">Ingresos</span>
+                            <span className="font-bold">{eur(monthlyReport.incTotal)}</span>
+                          </div>
+                          <div className="h-3.5 rounded-full bg-slate-200 overflow-hidden">
+                            <div
+                              className="h-full bg-emerald-500 rounded-full"
+                              style={{ width: `${(monthlyReport.incTotal / maxVal) * 100}%` }}
+                            />
+                          </div>
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex justify-between">
+                            <span className="font-medium text-rose-700">Gastos</span>
+                            <span className="font-bold">{eur(monthlyReport.expTotal)}</span>
+                          </div>
+                          <div className="h-3.5 rounded-full bg-slate-200 overflow-hidden">
+                            <div
+                              className="h-full bg-rose-500 rounded-full"
+                              style={{ width: `${(monthlyReport.expTotal / maxVal) * 100}%` }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* Desglose de movimientos del mes */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                  <div className="rounded-xl border border-slate-200 p-4 space-y-2">
+                    <h4 className="font-bold text-emerald-700">1. Ingresos</h4>
+                    {(monthlyReport.month.income || []).map((r) => (
+                      <div key={r.id} className="flex justify-between border-b border-slate-100 pb-1">
+                        <span>
+                          Día {r.day} · {r.concept}
+                        </span>
+                        <span className="font-semibold">{eur(r.total)}</span>
+                      </div>
                     ))}
-                  </tbody>
-                </table>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 p-4 space-y-2">
+                    <h4 className="font-bold text-rose-700">2. Gastos</h4>
+                    {(monthlyReport.month.expense || []).map((r) => (
+                      <div key={r.id} className="flex justify-between border-b border-slate-100 pb-1">
+                        <span>
+                          Día {r.day} · {r.concept}{' '}
+                          <span className="text-slate-400">({r.subcategory})</span>
+                        </span>
+                        <span className="font-semibold">{eur(r.total)}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="rounded-xl border border-slate-200 p-4 space-y-2">
+                    <h4 className="font-bold text-indigo-700">3. Saldo / Ajustes</h4>
+                    {(monthlyReport.month.balanceItems || []).map((r) => (
+                      <div key={r.id} className="flex justify-between border-b border-slate-100 pb-1">
+                        <span>
+                          Día {r.day} · {r.concept}
+                        </span>
+                        <span className="font-semibold">{eur(r.total)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Comparativa del mes */}
+                <div className="rounded-xl border border-slate-200 p-4 text-xs space-y-2">
+                  <h4 className="font-bold text-slate-800">Comparativa Banco vs App ({exportMonth})</h4>
+                  <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                    <div>
+                      <span className="text-slate-400 block">Gasto Banco</span>
+                      <strong>{eur(monthlyReport.compRow.bankExp)}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Gasto App</span>
+                      <strong>{eur(monthlyReport.compRow.appExp)}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Dif. Gasto</span>
+                      <strong>{eur(monthlyReport.compRow.diffExp)}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Ahorro Banco</span>
+                      <strong>{eur(monthlyReport.compRow.bankSav)}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Ahorro App</span>
+                      <strong>{eur(monthlyReport.compRow.appSav)}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Dif. Ahorro</span>
+                      <strong>{eur(monthlyReport.compRow.diffSav)}</strong>
+                    </div>
+                  </div>
+                </div>
               </div>
-            </div>
+            )}
+
+            {/* MODO 2: COMPARATIVA COMPLETA */}
+            {exportMode === 'comparison' && (
+              <div className="rounded-2xl bg-white border border-slate-200 p-6 space-y-6">
+                <div>
+                  <h2 className="font-bold text-lg">Informe de Comparativa Banco vs App</h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Evolución mensual de gastos y ahorros entre Banco y App
+                  </p>
+                </div>
+
+                {/* Gráfica comparativa por mes */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                  <h3 className="text-sm font-semibold text-slate-800">
+                    Gráfica comparativa de Gastos (Banco vs App)
+                  </h3>
+                  <div className="space-y-3 text-xs">
+                    {comparisonRows.map((row) => (
+                      <div key={row.ym} className="space-y-1">
+                        <div className="flex justify-between">
+                          <span className="font-semibold">{row.ym}</span>
+                          <span>
+                            Banco: <strong>{eur(row.bankExp)}</strong> · App:{' '}
+                            <strong>{eur(row.appExp)}</strong>
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <div className="h-2.5 rounded-full bg-slate-200 overflow-hidden">
+                            <div
+                              className="h-full bg-amber-500"
+                              style={{ width: `${(row.bankExp / maxCompVal) * 100}%` }}
+                            />
+                          </div>
+                          <div className="h-2.5 rounded-full bg-slate-200 overflow-hidden">
+                            <div
+                              className="h-full bg-blue-600"
+                              style={{ width: `${(row.appExp / maxCompVal) * 100}%` }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-2 pr-3">Mes</th>
+                        <th className="py-2 px-3 text-right">Gasto Banco</th>
+                        <th className="py-2 px-3 text-right">Gasto App</th>
+                        <th className="py-2 px-3 text-right">Dif. Gasto</th>
+                        <th className="py-2 px-3 text-right">Ahorro Banco</th>
+                        <th className="py-2 px-3 text-right">Ahorro App</th>
+                        <th className="py-2 px-3 text-right">Dif. Ahorro</th>
+                        <th className="py-2 pl-3">Notas</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {comparisonRows.map((row) => (
+                        <tr key={row.ym}>
+                          <td className="py-2 pr-3 font-medium">{row.ym}</td>
+                          <td className="py-2 px-3 text-right">{eur(row.bankExp)}</td>
+                          <td className="py-2 px-3 text-right">{eur(row.appExp)}</td>
+                          <td className="py-2 px-3 text-right">{eur(row.diffExp)}</td>
+                          <td className="py-2 px-3 text-right">{eur(row.bankSav)}</td>
+                          <td className="py-2 px-3 text-right">{eur(row.appSav)}</td>
+                          <td className="py-2 px-3 text-right">{eur(row.diffSav)}</td>
+                          <td className="py-2 pl-3 text-slate-500">{row.notes}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* MODO 3: INFORME ENTRE FECHAS */}
+            {exportMode === 'range' && (
+              <div className="rounded-2xl bg-white border border-slate-200 p-6 space-y-6">
+                <div>
+                  <h2 className="font-bold text-lg">
+                    Informe Contable del Hogar ({rangeStart} a {rangeEnd})
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Ingresos: {eur(reportTotals.bySection.Ingreso)} · Gastos:{' '}
+                    {eur(reportTotals.bySection.Gasto)} · Saldo: {eur(reportTotals.net)}
+                  </p>
+                </div>
+
+                {/* Gráfica comparativa Ingresos vs Gastos */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                  <h3 className="text-sm font-semibold text-slate-800">
+                    Comparativa visual Ingresos vs. Gastos
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="font-semibold text-emerald-700">Ingresos</span>
+                        <span className="font-bold">{eur(reportTotals.bySection.Ingreso)}</span>
+                      </div>
+                      <svg viewBox="0 0 100 10" preserveAspectRatio="none" className="w-full h-4 rounded-full bg-slate-200 overflow-hidden">
+                        <rect
+                          x="0"
+                          y="0"
+                          width={(Number(reportTotals.bySection.Ingreso || 0) / maxIncExpRange) * 100}
+                          height="10"
+                          rx="5"
+                          fill="#10b981"
+                        />
+                      </svg>
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="font-semibold text-rose-700">Gastos</span>
+                        <span className="font-bold">{eur(reportTotals.bySection.Gasto)}</span>
+                      </div>
+                      <svg viewBox="0 0 100 10" preserveAspectRatio="none" className="w-full h-4 rounded-full bg-slate-200 overflow-hidden">
+                        <rect
+                          x="0"
+                          y="0"
+                          width={(Number(reportTotals.bySection.Gasto || 0) / maxIncExpRange) * 100}
+                          height="10"
+                          rx="5"
+                          fill="#ef4444"
+                        />
+                      </svg>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Totals by section */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/40">
+                    <p className="text-xs text-slate-500">Total Ingresos</p>
+                    <p className="text-lg font-bold text-emerald-700">
+                      {eur(reportTotals.bySection.Ingreso)}
+                    </p>
+                  </div>
+                  <div className="p-3.5 rounded-xl border border-rose-200 bg-rose-50/40">
+                    <p className="text-xs text-slate-500">Total Gastos</p>
+                    <p className="text-lg font-bold text-rose-700">
+                      {eur(reportTotals.bySection.Gasto)}
+                    </p>
+                  </div>
+                  <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40">
+                    <p className="text-xs text-slate-500">Total Saldo / Ajustes</p>
+                    <p className="text-lg font-bold text-indigo-700">
+                      {eur(reportTotals.bySection.Saldo)}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Totals by subcategory + color chart */}
+                {reportTotals.bySubcategory.length > 0 && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                    <h3 className="text-sm font-semibold text-slate-800">
+                      Totales por subapartado y gráfica de gastos
+                    </h3>
+                    <div className="space-y-2.5">
+                      {reportTotals.bySubcategory.map((item, idx) => {
+                        const color = CHART_COLORS[idx % CHART_COLORS.length];
+                        const widthPct = (item.total / maxSubTotal) * 100;
+                        const sharePct =
+                          reportTotals.bySection.Gasto > 0
+                            ? ((item.total / reportTotals.bySection.Gasto) * 100).toFixed(1)
+                            : '0.0';
+                        return (
+                          <div key={item.name} className="space-y-1">
+                            <div className="flex justify-between text-xs">
+                              <span className="font-medium text-slate-700 flex items-center gap-2">
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full inline-block"
+                                  style={{ backgroundColor: color }}
+                                />
+                                {item.name}
+                              </span>
+                              <span className="font-bold text-slate-900">
+                                {eur(item.total)} ({sharePct}%)
+                              </span>
+                            </div>
+                            <svg
+                              viewBox="0 0 100 6"
+                              preserveAspectRatio="none"
+                              className="w-full h-3 rounded-full bg-slate-200 overflow-hidden"
+                            >
+                              <rect x="0" y="0" width={widthPct} height="6" rx="3" fill={color} />
+                            </svg>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Sorted rows table */}
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-2 pr-3">Fecha</th>
+                        <th className="py-2 px-3">Apartado</th>
+                        <th className="py-2 px-3">Subapartado</th>
+                        <th className="py-2 px-3">Concepto</th>
+                        <th className="py-2 px-3 text-right">Cant.</th>
+                        <th className="py-2 pl-3 text-right">Total</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {sortedReportRows.map((r) => (
+                        <tr key={r.id}>
+                          <td className="py-2 pr-3 whitespace-nowrap">{r.date}</td>
+                          <td className="py-2 px-3">{r.section}</td>
+                          <td className="py-2 px-3">{r.subcategory}</td>
+                          <td className="py-2 px-3">{r.concept}</td>
+                          <td className="py-2 px-3 text-right">{r.qty}</td>
+                          <td className="py-2 pl-3 text-right font-semibold">{eur(r.total)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </section>
         )}
       </main>
