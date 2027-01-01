@@ -669,7 +669,7 @@ export default function App() {
     e.target.value = '';
   };
 
-  // Comparison rows (all months present in data.months + selectedMonth)
+  // Comparison rows (Gasto Banco = Gasto App + (Ahorro App - Ahorro Banco))
   const comparisonRows = useMemo(() => {
     const keys = Array.from(new Set([...Object.keys(data.months || {}), selectedMonth])).sort();
     return keys.map((ym) => {
@@ -679,31 +679,48 @@ export default function App() {
       const sav = inc - exp;
 
       const comp = m.comparison || DEFAULT_MONTH_DATA().comparison;
-      const paperExp = parseFloat(String(comp.paperExpense || '0').replace(',', '.')) || 0;
-      const paperSav = parseFloat(String(comp.paperSavings || '0').replace(',', '.')) || 0;
-      const bankExp = comp.bankExpenseManual
+      const appExp = comp.bankExpenseManual
         ? parseFloat(String(comp.bankExpense || '0').replace(',', '.')) || 0
         : exp;
-      const bankSav = comp.bankSavingsManual
+      const appSav = comp.bankSavingsManual
         ? parseFloat(String(comp.bankSavings || '0').replace(',', '.')) || 0
         : sav;
+      const bankSav = parseFloat(String(comp.paperSavings || '0').replace(',', '.')) || 0;
+      const bankExp = appExp + (appSav - bankSav);
 
       return {
         ym,
-        bankExp: paperExp,
-        appExp: bankExp,
-        diffExp: paperExp - bankExp,
-        bankSav: paperSav,
-        appSav: bankSav,
-        diffSav: paperSav - bankSav,
+        bankExp,
+        appExp,
+        diffExp: bankExp - appExp,
+        bankSav,
+        appSav,
+        diffSav: bankSav - appSav,
         notes: comp.notes || '',
       };
     });
   }, [data.months, selectedMonth]);
 
+  const currentComparisonRow = useMemo(
+    () =>
+      comparisonRows.find((r) => r.ym === selectedMonth) || {
+        ym: selectedMonth,
+        bankExp: 0,
+        appExp: calcExpense,
+        diffExp: 0,
+        bankSav: 0,
+        appSav: calcBalance,
+        diffSav: 0,
+        notes: '',
+      },
+    [comparisonRows, selectedMonth, calcExpense, calcBalance]
+  );
+
   // Available months for monthly export selector
   const availableMonths = useMemo(() => {
-    const keys = Array.from(new Set([...Object.keys(data.months || {}), selectedMonth])).sort().reverse();
+    const keys = Array.from(new Set([...Object.keys(data.months || {}), selectedMonth]))
+      .sort()
+      .reverse();
     return keys;
   }, [data.months, selectedMonth]);
 
@@ -1597,18 +1614,15 @@ export default function App() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
               <div className="space-y-3">
                 <div>
-                  <label className="block text-xs text-slate-500 mb-1">Gasto Banco (€)</label>
+                  <label className="block text-xs text-slate-500 mb-1">
+                    Gasto Banco (€) · Auto: Gasto App + (Ahorro App - Ahorro Banco)
+                  </label>
                   <input
                     type="number"
                     step="0.01"
-                    value={monthObj.comparison.paperExpense}
-                    onChange={(e) =>
-                      updateMonth((m) => ({
-                        ...m,
-                        comparison: { ...m.comparison, paperExpense: e.target.value },
-                      }))
-                    }
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300"
+                    readOnly
+                    value={currentComparisonRow.bankExp.toFixed(2)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-700"
                   />
                 </div>
                 <div>
@@ -2163,7 +2177,11 @@ export default function App() {
                         <span className="font-semibold text-emerald-700">Ingresos</span>
                         <span className="font-bold">{eur(reportTotals.bySection.Ingreso)}</span>
                       </div>
-                      <svg viewBox="0 0 100 10" preserveAspectRatio="none" className="w-full h-4 rounded-full bg-slate-200 overflow-hidden">
+                      <svg
+                        viewBox="0 0 100 10"
+                        preserveAspectRatio="none"
+                        className="w-full h-4 rounded-full bg-slate-200 overflow-hidden"
+                      >
                         <rect
                           x="0"
                           y="0"
@@ -2179,7 +2197,11 @@ export default function App() {
                         <span className="font-semibold text-rose-700">Gastos</span>
                         <span className="font-bold">{eur(reportTotals.bySection.Gasto)}</span>
                       </div>
-                      <svg viewBox="0 0 100 10" preserveAspectRatio="none" className="w-full h-4 rounded-full bg-slate-200 overflow-hidden">
+                      <svg
+                        viewBox="0 0 100 10"
+                        preserveAspectRatio="none"
+                        className="w-full h-4 rounded-full bg-slate-200 overflow-hidden"
+                      >
                         <rect
                           x="0"
                           y="0"
